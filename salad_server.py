@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Ricks Clip Skill + /files (v2.4).
+"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Animation Skills + Ricks Clip Skill + /files (v2.5).
 
 Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), and 48 GB+ GPUs:
 - Targets AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF (v6 + shared rank-8 Repair LoRA)
@@ -10,7 +10,10 @@ Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), a
 - 120s upstream read timeout + Turn start / TTFT / Turn done + MCP start/done latency logging
 - Safe bash -c execution with start_new_session/killpg + 12,000-char head+tail output capping
 - Non-crashing IMDS reallocate (never os._exit(1) on HTTP 500)
-- Background auto-installer for JosuaZxz/ricks-clip-skill + Blender 5.2 LTS + Node.js 22 + FFmpeg + Whisper deps
+- Background auto-installer for BOTH skill suites (individually toggleable via env vars):
+  1) artemnovitckii/claude-animation-skills (`INSTALL_ANIMATION_SKILLS`, optional `ANIMATION_SKILLS_VOICE`)
+  2) JosuaZxz/ricks-clip-skill + Blender 5.2 LTS (`INSTALL_RICKS_SKILL`, `BLENDER_VERSION`, `FISH_API_KEY`)
+- Shared system prerequisites (git, ffmpeg, Node.js 22 LTS, Chromium/Playwright + GL/EGL/libass libs)
 - Async background job MCP tools (`start_job`, `check_job`, `stop_job`, `list_jobs`) to bypass 100s Gateway timeout
 - Token-protected `/files` & `/files/{path}` MP4/PNG download & Safari Range-streaming routes + `get_download_url` & `list_skills`
 """
@@ -92,6 +95,18 @@ CLOAKBROWSER_HUMANIZE = env_bool("CLOAKBROWSER_HUMANIZE", True)
 CLOAKBROWSER_GEOIP = env_bool("CLOAKBROWSER_GEOIP", False)
 INSTALL_BROWSER = env_bool("INSTALL_BROWSER", True)
 
+# Skill Suite 1: artemnovitckii/claude-animation-skills (16 reel/animation skills)
+INSTALL_ANIMATION_SKILLS = env_bool("INSTALL_ANIMATION_SKILLS", True)
+ANIMATION_SKILLS_VOICE = env_bool("ANIMATION_SKILLS_VOICE", False)
+ANIMATION_SKILLS_IPV4 = env_bool("ANIMATION_SKILLS_IPV4", True)
+ANIMATION_SKILLS_REPO = os.getenv(
+    "ANIMATION_SKILLS_REPO", "https://github.com/artemnovitckii/claude-animation-skills.git"
+).strip()
+ANIMATION_SKILLS_DIR = Path(
+    os.getenv("ANIMATION_SKILLS_DIR", "/workspace/claude-animation-skills")
+)
+
+# Skill Suite 2: JosuaZxz/ricks-clip-skill (Blender 5.2 GPU + Remotion pipeline)
 INSTALL_RICKS_SKILL = env_bool("INSTALL_RICKS_SKILL", True)
 RICKS_REPO_URL = os.getenv(
     "RICKS_REPO_URL", "https://github.com/JosuaZxz/ricks-clip-skill.git"
@@ -112,7 +127,9 @@ MIN_DOWNLOAD_MBPS = float(os.getenv("MIN_DOWNLOAD_MBPS", "15.0"))
 MCP_MAX_OUTPUT_CHARS = max(512, int(os.getenv("MCP_MAX_OUTPUT_CHARS", "12000")))
 MCP_MAX_LIST_ENTRIES = max(10, int(os.getenv("MCP_MAX_LIST_ENTRIES", "200")))
 MAX_JOB_TIMEOUT_SEC = max(60, int(os.getenv("MAX_JOB_TIMEOUT_SEC", "3600")))
-DEFAULT_JOB_TIMEOUT_SEC = min(MAX_JOB_TIMEOUT_SEC, max(60, int(os.getenv("DEFAULT_JOB_TIMEOUT_SEC", "1800"))))
+DEFAULT_JOB_TIMEOUT_SEC = min(
+    MAX_JOB_TIMEOUT_SEC, max(60, int(os.getenv("DEFAULT_JOB_TIMEOUT_SEC", "1800")))
+)
 
 _RAW_CTX = os.getenv("CTX_CANDIDATES", "").strip()
 CTX_OVERRIDE: Optional[List[int]] = (
@@ -147,6 +164,10 @@ RUNTIME: Dict[str, Any] = {
     "lazy_mode_active": False,
     "browser_ready": False,
     "browser_error": None,
+    "anim_skills_ready": False,
+    "anim_skills_phase": "disabled" if not INSTALL_ANIMATION_SKILLS else "pending",
+    "anim_skills_error": None,
+    "anim_skills_voice": ANIMATION_SKILLS_VOICE,
     "ricks_ready": False,
     "ricks_phase": "disabled" if not INSTALL_RICKS_SKILL else "pending",
     "ricks_error": None,
@@ -205,7 +226,10 @@ def _read_tail_chars(path: Path, max_chars: int) -> str:
             raw = fh.read().decode("utf-8", errors="replace")
         if len(raw) > max_chars:
             omitted = size - len(raw[-max_chars:].encode("utf-8", errors="ignore"))
-            return f"...[showing tail of log (~{max(0, omitted):,} earlier bytes omitted)]...\n" + raw[-max_chars:]
+            return (
+                f"...[showing tail of log (~{max(0, omitted):,} earlier bytes omitted)]...\n"
+                + raw[-max_chars:]
+            )
         return raw
     except Exception as e:
         return f"(failed to read job log: {e})"
@@ -319,7 +343,7 @@ def trigger_salad_reallocate(reason: str) -> bool:
 # ==============================================================================
 def fetch_hf_repo_files(repo_id: str) -> List[str]:
     api_url = f"https://huggingface.co/api/models/{repo_id}"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.4"})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.5"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         meta = json.loads(resp.read().decode("utf-8"))
     return [s["rfilename"] for s in meta.get("siblings", []) if s.get("rfilename")]
@@ -404,7 +428,7 @@ def download_hf_file(
     total_bytes = 0
     try:
         head_req = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.4"}
+            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.5"}
         )
         with urllib.request.urlopen(head_req, timeout=20) as hresp:
             total_bytes = int(hresp.headers.get("Content-Length", "0"))
@@ -416,7 +440,7 @@ def download_hf_file(
         return dest
 
     set_phase(f"Downloading {dest.name} ({total_bytes / 1e9:.2f} GB)...")
-    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.4"})
+    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.5"})
     start_ts = time.time()
     last_log_ts = start_ts
     downloaded = 0
@@ -467,7 +491,7 @@ def download_hf_file(
 
 
 # ==============================================================================
-# Shared Background Installers: CloakBrowser + ricks-clip-skill (Blender 5.2)
+# Shared Background Installers: CloakBrowser + Animation Skills + Ricks Skill
 # ==============================================================================
 def _pip_install(packages: List[str], timeout: int = 360) -> None:
     cmd = [sys.executable, "-m", "pip", "install", "--break-system-packages", "-q"] + packages
@@ -526,7 +550,7 @@ def _install_blender_52() -> str:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.4"},
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.5"},
             )
             with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out:
                 if getattr(resp, "status", 200) != 200:
@@ -616,76 +640,129 @@ def ensure_cloakbrowser_ready() -> None:
         log(f"CloakBrowser install failed (LLM + workspace MCP still active): {e}")
 
 
-def ensure_ricks_skill_ready() -> None:
-    """Installs Blender 5.2 LTS, Node.js 22, FFmpeg, GL/EGL libs, Python DSP/Whisper deps, and ricks-clip-skill."""
+def _ensure_shared_video_prereqs() -> None:
+    """Installs shared system packages (git, ffmpeg, Node 22 LTS, Chromium/Playwright + GL/EGL/libass)."""
+    log("Video skills: installing shared prerequisites (git, ffmpeg, Node 22 LTS, Chromium/GL libs)...")
+    with SYS_INSTALL_LOCK:
+        subprocess.run(
+            [
+                "bash",
+                "-c",
+                "set -e; apt-get update -qq; "
+                "apt-get install -y -qq "
+                "git ffmpeg xz-utils gnupg xvfb "
+                "libegl1 libgl1 libx11-6 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libxrender1 "
+                "libass9 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 "
+                "libxcomposite1 libxdamage1 libxrandr2 libgbm1 >/dev/null; "
+                "(apt-get install -y -qq libasound2t64 || apt-get install -y -qq libasound2) >/dev/null 2>&1 || true",
+            ],
+            check=True,
+            timeout=300,
+        )
+        RUNTIME["ffmpeg_ready"] = shutil.which("ffmpeg") is not None
+
+        node_ver = _cmd_first_line(["node", "-v"])
+        need_node = True
+        if node_ver and node_ver.startswith("v"):
+            try:
+                major = int(node_ver[1:].split(".", 1)[0])
+                if major >= 18:
+                    need_node = False
+            except ValueError:
+                pass
+
+        if need_node:
+            log("Video skills: installing Node.js 22 LTS...")
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    "set -e; /usr/bin/curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/ns22.sh "
+                    "&& bash /tmp/ns22.sh >/dev/null && apt-get install -y -qq nodejs >/dev/null "
+                    "&& rm -f /tmp/ns22.sh",
+                ],
+                check=True,
+                timeout=240,
+            )
+            node_ver = _cmd_first_line(["node", "-v"])
+        RUNTIME["node_version"] = node_ver
+        log(f"Video skills: shared prereqs ready (node={node_ver}, ffmpeg={RUNTIME['ffmpeg_ready']})")
+
+
+def _install_claude_animation_skills() -> None:
+    if not INSTALL_ANIMATION_SKILLS:
+        RUNTIME["anim_skills_phase"] = "disabled"
+        return
+
+    try:
+        RUNTIME["anim_skills_error"] = None
+        RUNTIME["anim_skills_phase"] = "cloning_repo"
+        if not (ANIMATION_SKILLS_DIR / "install.sh").is_file():
+            if ANIMATION_SKILLS_DIR.exists():
+                shutil.rmtree(ANIMATION_SKILLS_DIR, ignore_errors=True)
+            ANIMATION_SKILLS_DIR.parent.mkdir(parents=True, exist_ok=True)
+            log(f"claude-animation-skills: cloning {ANIMATION_SKILLS_REPO} -> {ANIMATION_SKILLS_DIR}")
+            subprocess.run(
+                ["git", "clone", "--depth", "1", ANIMATION_SKILLS_REPO, str(ANIMATION_SKILLS_DIR)],
+                check=True,
+                timeout=120,
+            )
+        else:
+            log(f"claude-animation-skills: repo already present at {ANIMATION_SKILLS_DIR}")
+
+        RUNTIME["anim_skills_phase"] = (
+            "running_install_voice" if ANIMATION_SKILLS_VOICE else "running_install"
+        )
+        install_cmd = ["./install.sh", "--voice"] if ANIMATION_SKILLS_VOICE else ["./install.sh"]
+        env = dict(os.environ)
+        if ANIMATION_SKILLS_IPV4:
+            env["ANIM_IPV4"] = "1"
+        anim_log = Path("/tmp/anim_install.log")
+        log(
+            f"claude-animation-skills: running {' '.join(install_cmd)} "
+            f"(ANIM_IPV4={env.get('ANIM_IPV4', '0')}, log={anim_log})..."
+        )
+        with open(anim_log, "w", encoding="utf-8") as fh:
+            res = subprocess.run(
+                install_cmd,
+                cwd=str(ANIMATION_SKILLS_DIR),
+                env=env,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                timeout=900 if ANIMATION_SKILLS_VOICE else 600,
+            )
+        if res.returncode != 0:
+            tail = tail_file(anim_log, lines=20)
+            raise RuntimeError(f"install.sh exited {res.returncode}:\n{tail}")
+
+        RUNTIME["anim_skills_ready"] = True
+        RUNTIME["anim_skills_phase"] = "ready"
+        log(
+            f"claude-animation-skills READY | voice={ANIMATION_SKILLS_VOICE} | "
+            f"dir={ANIMATION_SKILLS_DIR}"
+        )
+    except Exception as e:
+        RUNTIME["anim_skills_ready"] = False
+        RUNTIME["anim_skills_phase"] = "failed"
+        RUNTIME["anim_skills_error"] = str(e)
+        log(f"claude-animation-skills install failed (LLM + workspace MCP still active): {e}")
+
+
+def _install_ricks_clip_skill() -> None:
     if not INSTALL_RICKS_SKILL:
         RUNTIME["ricks_phase"] = "disabled"
         return
 
     try:
         RUNTIME["ricks_error"] = None
-        RUNTIME["ricks_phase"] = "installing_system_deps"
-        log("ricks-clip-skill: installing system packages (git, ffmpeg, GL/EGL, libass, Chromium libs)...")
-
-        with SYS_INSTALL_LOCK:
-            subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    "set -e; apt-get update -qq; "
-                    "apt-get install -y -qq "
-                    "git ffmpeg xz-utils gnupg xvfb "
-                    "libegl1 libgl1 libx11-6 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libxrender1 "
-                    "libass9 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 "
-                    "libxcomposite1 libxdamage1 libxrandr2 libgbm1 >/dev/null; "
-                    "(apt-get install -y -qq libasound2t64 || apt-get install -y -qq libasound2) >/dev/null 2>&1 || true",
-                ],
-                check=True,
-                timeout=300,
-            )
-
-            RUNTIME["ffmpeg_ready"] = shutil.which("ffmpeg") is not None
-
-            # Ensure Node.js 18+ (install Node.js 22 LTS if missing or older than 18)
-            RUNTIME["ricks_phase"] = "installing_node"
-            node_ver = _cmd_first_line(["node", "-v"])
-            need_node = True
-            if node_ver and node_ver.startswith("v"):
-                try:
-                    major = int(node_ver[1:].split(".", 1)[0])
-                    if major >= 18:
-                        need_node = False
-                except ValueError:
-                    pass
-
-            if need_node:
-                log("ricks-clip-skill: installing Node.js 22 LTS...")
-                subprocess.run(
-                    [
-                        "bash",
-                        "-c",
-                        "set -e; /usr/bin/curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/ns22.sh "
-                        "&& bash /tmp/ns22.sh >/dev/null && apt-get install -y -qq nodejs >/dev/null "
-                        "&& rm -f /tmp/ns22.sh",
-                    ],
-                    check=True,
-                    timeout=240,
-                )
-                node_ver = _cmd_first_line(["node", "-v"])
-            RUNTIME["node_version"] = node_ver
-            log(f"ricks-clip-skill: Node.js ready ({node_ver})")
-
-        # Download & extract Blender 5.2 LTS outside apt lock so CloakBrowser isn't blocked
         RUNTIME["ricks_phase"] = "installing_blender"
         RUNTIME["blender_version"] = _install_blender_52()
 
-        # Python audio/alignment deps (numpy, scipy, faster-whisper, requests, pillow)
         RUNTIME["ricks_phase"] = "installing_python_deps"
         log("ricks-clip-skill: installing Python deps (numpy, scipy, faster-whisper, requests, pillow)...")
         with SYS_INSTALL_LOCK:
             _pip_install(["numpy", "scipy", "faster-whisper", "requests", "pillow"], timeout=420)
 
-        # Clone JosuaZxz/ricks-clip-skill into /workspace/ricks-clip-skill
         RUNTIME["ricks_phase"] = "cloning_repo"
         if not (RICKS_DIR / "skills").is_dir():
             if RICKS_DIR.exists():
@@ -713,6 +790,33 @@ def ensure_ricks_skill_ready() -> None:
         RUNTIME["ricks_phase"] = "failed"
         RUNTIME["ricks_error"] = str(e)
         log(f"ricks-clip-skill install failed (LLM + workspace MCP still active): {e}")
+
+
+def ensure_skill_suites_ready() -> None:
+    """Coordinated background worker installing shared prereqs, then enabled animation skill suites."""
+    if not (INSTALL_ANIMATION_SKILLS or INSTALL_RICKS_SKILL):
+        return
+
+    try:
+        if INSTALL_ANIMATION_SKILLS:
+            RUNTIME["anim_skills_phase"] = "installing_system_deps"
+        if INSTALL_RICKS_SKILL:
+            RUNTIME["ricks_phase"] = "installing_system_deps"
+        _ensure_shared_video_prereqs()
+    except Exception as e:
+        err = f"Shared prerequisites failed: {e}"
+        log(err)
+        if INSTALL_ANIMATION_SKILLS:
+            RUNTIME["anim_skills_phase"] = "failed"
+            RUNTIME["anim_skills_error"] = err
+        if INSTALL_RICKS_SKILL:
+            RUNTIME["ricks_phase"] = "failed"
+            RUNTIME["ricks_error"] = err
+        return
+
+    # Run claude-animation-skills first (faster setup), then ricks-clip-skill + Blender 5.2
+    _install_claude_animation_skills()
+    _install_ricks_clip_skill()
 
 
 def run_cloakbrowser_fetch(url: str, wait_ms: int = 1500) -> Tuple[str, bool]:
@@ -825,7 +929,11 @@ def start_async_job(command: str, cwd: Optional[str], timeout: Optional[int]) ->
     if not os.path.isdir(work_dir):
         return f"[error] Working directory does not exist: {work_dir}", True
 
-    eff_timeout = DEFAULT_JOB_TIMEOUT_SEC if timeout is None else max(10, min(int(timeout), MAX_JOB_TIMEOUT_SEC))
+    eff_timeout = (
+        DEFAULT_JOB_TIMEOUT_SEC
+        if timeout is None
+        else max(10, min(int(timeout), MAX_JOB_TIMEOUT_SEC))
+    )
     job_id = uuid.uuid4().hex[:8]
     log_path = JOBS_DIR / f"{job_id}.log"
 
@@ -859,7 +967,9 @@ def start_async_job(command: str, cwd: Optional[str], timeout: Optional[int]) ->
             "finished_at": None,
         }
 
-    threading.Thread(target=_watch_job, args=(job_id, proc, log_fh, eff_timeout), daemon=True).start()
+    threading.Thread(
+        target=_watch_job, args=(job_id, proc, log_fh, eff_timeout), daemon=True
+    ).start()
     log(f"JOB start id={job_id} pid={proc.pid} timeout={eff_timeout}s cmd={command[:80]!r}")
     return (
         json.dumps(
@@ -889,7 +999,11 @@ def check_async_job(job_id: str, tail_chars: Optional[int] = None) -> Tuple[str,
     elapsed = round((snap["finished_at"] or time.time()) - snap["started_at"], 1)
     log_path = Path(snap["log_path"])
     log_bytes = log_path.stat().st_size if log_path.exists() else 0
-    requested_tail = 6000 if tail_chars is None else max(256, min(int(tail_chars), MCP_MAX_OUTPUT_CHARS - 600))
+    requested_tail = (
+        6000
+        if tail_chars is None
+        else max(256, min(int(tail_chars), MCP_MAX_OUTPUT_CHARS - 600))
+    )
     tail = _read_tail_chars(log_path, requested_tail)
 
     header = (
@@ -1104,8 +1218,8 @@ def bootstrap_worker() -> None:
 
         if USE_CLOAKBROWSER:
             threading.Thread(target=ensure_cloakbrowser_ready, daemon=True).start()
-        if INSTALL_RICKS_SKILL:
-            threading.Thread(target=ensure_ricks_skill_ready, daemon=True).start()
+        if INSTALL_ANIMATION_SKILLS or INSTALL_RICKS_SKILL:
+            threading.Thread(target=ensure_skill_suites_ready, daemon=True).start()
 
         model_rfile, lora_rfile = resolve_hf_model_and_lora(HF_REPO, effective_variant)
         cleanup_old_models(MODEL_CACHE_DIR, [model_rfile, lora_rfile or ""])
@@ -1202,7 +1316,7 @@ def _build_file_download_url(rel_posix: str, download: bool = False) -> str:
 
 def discover_installed_skills() -> Dict[str, Any]:
     skills: List[Dict[str, str]] = []
-    search_roots = [RICKS_DIR / "skills"]
+    search_roots = [ANIMATION_SKILLS_DIR / "skills", RICKS_DIR / "skills"]
     if WORKSPACE_DIR.exists():
         for child in sorted(WORKSPACE_DIR.iterdir()):
             cand = child / "skills"
@@ -1229,6 +1343,10 @@ def discover_installed_skills() -> Dict[str, Any]:
             )
 
     return {
+        "anim_skills_ready": RUNTIME["anim_skills_ready"],
+        "anim_skills_phase": RUNTIME["anim_skills_phase"],
+        "anim_skills_error": RUNTIME["anim_skills_error"],
+        "anim_skills_voice": RUNTIME["anim_skills_voice"],
         "ricks_ready": RUNTIME["ricks_ready"],
         "ricks_phase": RUNTIME["ricks_phase"],
         "ricks_error": RUNTIME["ricks_error"],
@@ -1272,7 +1390,8 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                     "description": (
                         "Execute a short (<60s) bash shell command inside the SaladCloud Linux container. "
                         f"Output is capped at {MCP_MAX_OUTPUT_CHARS:,} chars (head+tail kept). "
-                        "For long tasks (Blender renders, npm install, Remotion builds >60s), use start_job + check_job instead."
+                        "For long tasks (Blender renders, 3D build.py renders, npm install, Remotion builds >60s), "
+                        "use start_job + check_job instead."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -1293,9 +1412,9 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                 {
                     "name": "start_job",
                     "description": (
-                        "Start a long-running background shell command (Blender 5.2 renders, npm install, "
-                        "Remotion video renders, Whisper alignment) without hitting SaladCloud's 100s gateway timeout. "
-                        "Returns a job_id; poll with check_job every 10-20 seconds."
+                        "Start a long-running background shell command (Blender 5.2 renders, 3D animation-skills "
+                        "build.py renders, npm install, Remotion builds, Whisper alignment) without hitting "
+                        "SaladCloud's 100s gateway timeout. Returns a job_id; poll with check_job every 10-20s."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -1371,8 +1490,8 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                 {
                     "name": "list_skills",
                     "description": (
-                        "List installed agent skills (such as ricks-clips-animation and brain-snack-animation), "
-                        "their SKILL.md paths, and Blender 5.2 / Node / FFmpeg / FISH_API_KEY readiness."
+                        "List all installed agent skills across claude-animation-skills and ricks-clip-skill, "
+                        "their SKILL.md paths, and Blender 5.2 / Node / FFmpeg / voice / FISH_API_KEY readiness."
                     ),
                     "inputSchema": {"type": "object", "properties": {}},
                 },
@@ -1664,12 +1783,13 @@ def detect_degenerate_loop(buffer: str) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config v2.4-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
+        f"Config v2.5-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
         f"queue_maxsize={SSE_QUEUE_MAXSIZE} | keepalive={SSE_KEEPALIVE_SEC:.1f}s | "
         f"uvicorn_keepalive={UVICORN_KEEPALIVE_SEC}s | read_timeout={UPSTREAM_READ_TIMEOUT:.0f}s | "
         f"mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | repair_lora={USE_REPAIR_LORA} | mtp={ENABLE_MTP} | "
         f"loop_breaker={ENABLE_LOOP_BREAKER} | loopguard={USE_LOOPGUARD_TEMPLATE} | "
         f"think_budget={THINK_HARD_BUDGET} | cloakbrowser={USE_CLOAKBROWSER} | "
+        f"anim_skills={INSTALL_ANIMATION_SKILLS} (voice={ANIMATION_SKILLS_VOICE}) | "
         f"ricks_skill={INSTALL_RICKS_SKILL} (blender={BLENDER_VERSION})"
     )
     threading.Thread(target=bootstrap_worker, daemon=True).start()
@@ -1679,7 +1799,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="SaladCloud Qwen4-35B-A3B Uncensored + MCP + Ricks Clip Skill Gateway",
+    title="SaladCloud Qwen4-35B-A3B Uncensored + MCP + Animation Skills + Ricks Clip Skill Gateway",
     lifespan=lifespan,
 )
 
@@ -1715,7 +1835,9 @@ def verify_file_auth(authorization: Optional[str], query_token: Optional[str]) -
         return
     if query_token and hmac.compare_digest(query_token.strip(), expected):
         return
-    _check_bearer(authorization, expected, "Invalid file token (pass ?token=MCP_TOKEN or Bearer header)")
+    _check_bearer(
+        authorization, expected, "Invalid file token (pass ?token=MCP_TOKEN or Bearer header)"
+    )
 
 
 def _remember_request_origin(request: Request) -> None:
@@ -1724,7 +1846,11 @@ def _remember_request_origin(request: Request) -> None:
     host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
     if not host or host.startswith("127.0.0.1") or host.startswith("localhost"):
         return
-    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    proto = (
+        (request.headers.get("x-forwarded-proto") or request.url.scheme or "https")
+        .split(",")[0]
+        .strip()
+    )
     RUNTIME["detected_base_url"] = f"{proto}://{host}"
 
 
@@ -1733,7 +1859,7 @@ async def root() -> JSONResponse:
     return JSONResponse(
         {
             "service": "salad-qwen4-mcp",
-            "version": "2.4.0",
+            "version": "2.5.0",
             "ready": RUNTIME["ready"],
             "phase": RUNTIME["phase"],
             "hf_repo": HF_REPO,
@@ -1748,6 +1874,10 @@ async def root() -> JSONResponse:
             "mtp_active": RUNTIME["mtp_active"],
             "lazy_mode_active": RUNTIME["lazy_mode_active"],
             "browser_ready": RUNTIME["browser_ready"],
+            "anim_skills_ready": RUNTIME["anim_skills_ready"],
+            "anim_skills_phase": RUNTIME["anim_skills_phase"],
+            "anim_skills_error": RUNTIME["anim_skills_error"],
+            "anim_skills_voice": RUNTIME["anim_skills_voice"],
             "ricks_ready": RUNTIME["ricks_ready"],
             "ricks_phase": RUNTIME["ricks_phase"],
             "ricks_error": RUNTIME["ricks_error"],
@@ -1776,6 +1906,7 @@ async def health() -> JSONResponse:
                 "status": "starting",
                 "phase": RUNTIME["phase"],
                 "gpu_profile": RUNTIME["gpu_profile"],
+                "anim_skills_phase": RUNTIME["anim_skills_phase"],
                 "ricks_phase": RUNTIME["ricks_phase"],
                 "error": RUNTIME["error"],
             },
@@ -1784,7 +1915,7 @@ async def health() -> JSONResponse:
         status_code=200,
         content={
             "status": "ok",
-            "version": "2.4.0",
+            "version": "2.5.0",
             "hf_repo": HF_REPO,
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
@@ -1797,6 +1928,9 @@ async def health() -> JSONResponse:
             "sse_queue_maxsize": SSE_QUEUE_MAXSIZE,
             "sse_keepalive_sec": SSE_KEEPALIVE_SEC,
             "browser_ready": RUNTIME["browser_ready"],
+            "anim_skills_ready": RUNTIME["anim_skills_ready"],
+            "anim_skills_phase": RUNTIME["anim_skills_phase"],
+            "anim_skills_voice": RUNTIME["anim_skills_voice"],
             "ricks_ready": RUNTIME["ricks_ready"],
             "ricks_phase": RUNTIME["ricks_phase"],
             "blender_version": RUNTIME["blender_version"],
@@ -1809,7 +1943,9 @@ async def health() -> JSONResponse:
 
 @app.get("/.well-known/{_path:path}")
 async def well_known_not_found(_path: str) -> JSONResponse:
-    return JSONResponse(status_code=404, content={"error": "OAuth not configured; use Bearer token."})
+    return JSONResponse(
+        status_code=404, content={"error": "OAuth not configured; use Bearer token."}
+    )
 
 
 # ==============================================================================
@@ -2259,7 +2395,7 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
                 "result": {
                     "protocolVersion": client_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.4.0"},
+                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.5.0"},
                 },
             },
             str(uuid.uuid4()),
