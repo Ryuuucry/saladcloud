@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + CloakBrowser.
+"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + CloakBrowser (v2.2).
 
-Supports RTX 5090 (32 GB) and RTX 3090/4090 (24 GB) on SaladCloud with:
-- Auto GPU & disk-aware variant selection (IQ4_XS-GSQ / IQ3_S-GSQ) + shared Repair LoRA
-- PLE CPU offload (-ot per_layer_token_embd=CPU), lazy-mmap for 24 GB RAM, and optional MTP
-- Fast (no-think) and -think OpenAI /v1 aliases with non-blocking SSE keepalive pings
-- Conservative loop breaker & per-turn finish_reason logging for tool-stop debugging
-- Streamable HTTP /mcp workspace tools (capped head+tail output) + optional CloakBrowser tool
+Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB) and RTX 3090/4090 (24 GB):
+- Supports all 19 Qwen 4 env vars (Repair LoRA, MTP, LoopGuard, MCP workspace, CloakBrowser)
+- SSE Queue maxsize=512 (env SSE_QUEUE_MAXSIZE), 30s put timeout, non-dropping sentinel close
+- 120s upstream read timeout (env UPSTREAM_READ_TIMEOUT) + Turn start / TTFT / Turn done logs
+- MCP start/done latency logging + bash -c with start_new_session/killpg on timeout
+- Non-crashing IMDS reallocate (never os._exit(1) on HTTP 500) + smart lazy-mmap RAM threshold
 """
 
 import asyncio
@@ -14,14 +14,17 @@ import hmac
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -32,13 +35,21 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 
 # ==============================================================================
-# Configuration (Supports All 19 SaladCloud Qwen 4 Environment Variables)
+# Configuration (Matches All 19 SaladCloud Environment Variables + Optional Tuning)
 # ==============================================================================
 def env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
-    if raw is None:
+    if raw is None or raw.strip() == "":
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def env_float(names: Tuple[str, ...], default: float) -> float:
+    for name in names:
+        raw = os.getenv(name)
+        if raw is not None and raw.strip() != "":
+            return float(raw.strip())
+    return default
 
 
 HOST = os.getenv("HOST", "::")
@@ -57,11 +68,11 @@ USE_REPAIR_LORA = env_bool("USE_REPAIR_LORA", True)
 REPAIR_LORA_FILE = os.getenv(
     "REPAIR_LORA_FILE", "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf"
 ).strip()
-ENABLE_MTP = env_bool("ENABLE_MTP", True)
+ENABLE_MTP = env_bool("ENABLE_MTP", False)
 MTP_DRAFT_MAX = max(1, int(os.getenv("MTP_DRAFT_MAX", "2")))
 CLEAN_OLD_MODELS = env_bool("CLEAN_OLD_MODELS", True)
-ENABLE_LOOP_BREAKER = env_bool("ENABLE_LOOP_BREAKER", True)
-USE_LOOPGUARD_TEMPLATE = env_bool("USE_LOOPGUARD_TEMPLATE", True)
+ENABLE_LOOP_BREAKER = env_bool("ENABLE_LOOP_BREAKER", False)
+USE_LOOPGUARD_TEMPLATE = env_bool("USE_LOOPGUARD_TEMPLATE", False)
 
 ENABLE_WORKSPACE_MCP = env_bool("ENABLE_WORKSPACE_MCP", True)
 USE_CLOAKBROWSER = env_bool("USE_CLOAKBROWSER", True)
@@ -71,12 +82,11 @@ CLOAKBROWSER_GEOIP = env_bool("CLOAKBROWSER_GEOIP", False)
 INSTALL_BROWSER = env_bool("INSTALL_BROWSER", True)
 
 THINK_HARD_BUDGET = max(0, int(os.getenv("THINK_HARD_BUDGET", "1024")))
-SSE_KEEPALIVE_SEC = float(
-    os.getenv("KEEPALIVE_INTERVAL") or os.getenv("SSE_KEEPALIVE_SEC") or "10.0"
-)
+SSE_KEEPALIVE_SEC = env_float(("KEEPALIVE_INTERVAL", "SSE_KEEPALIVE_SEC"), 10.0)
+SSE_QUEUE_MAXSIZE = max(64, int(os.getenv("SSE_QUEUE_MAXSIZE", "512")))
+UPSTREAM_READ_TIMEOUT = env_float(("UPSTREAM_READ_TIMEOUT",), 120.0)
 MIN_FREE_VRAM_MIB = int(os.getenv("MIN_FREE_VRAM_MIB", "600"))
 
-# Download speed watchdog & MCP output caps (prevents 100s SaladCloud gateway timeouts)
 AUTO_REALLOCATE = env_bool("AUTO_REALLOCATE", True)
 MIN_DOWNLOAD_MBPS = float(os.getenv("MIN_DOWNLOAD_MBPS", "15.0"))
 MCP_MAX_OUTPUT_CHARS = max(512, int(os.getenv("MCP_MAX_OUTPUT_CHARS", "12000")))
@@ -176,8 +186,7 @@ def system_ram_gib() -> float:
         with open("/proc/meminfo", "r", encoding="utf-8") as fh:
             for line in fh:
                 if line.startswith("MemTotal:"):
-                    kb = int(line.split()[1])
-                    return kb / (1024 * 1024)
+                    return int(line.split()[1]) / (1024 * 1024)
     except Exception:
         pass
     return 0.0
@@ -185,8 +194,7 @@ def system_ram_gib() -> float:
 
 def disk_free_gb(path: Path) -> float:
     try:
-        usage = shutil.disk_usage(path)
-        return usage.free / 1e9
+        return shutil.disk_usage(path).free / 1e9
     except Exception:
         return 0.0
 
@@ -204,7 +212,6 @@ def select_gpu_profile(gpu_name: str, total_mib: int, free_disk_gb: float) -> Di
         }
 
     if "5090" in low or (28000 <= total_mib < 44000):
-        # IQ4_XS-GSQ is ~34 GB; use it if disk has >= 42 GB free, else IQ3_S-GSQ (~28.1 GB)
         default_var = "IQ4_XS-GSQ" if free_disk_gb >= 42.0 else "IQ3_S-GSQ"
         return {
             "profile": "rtx-5090-32gb",
@@ -219,8 +226,8 @@ def select_gpu_profile(gpu_name: str, total_mib: int, free_disk_gb: float) -> Di
     }
 
 
-def trigger_salad_reallocate(reason: str) -> None:
-    """Calls SaladCloud IMDS to drop a slow residential node and request a new host."""
+def trigger_salad_reallocate(reason: str) -> bool:
+    """Calls SaladCloud IMDS to request a new host. Never exits on HTTP 500."""
     log(f"TRIGGERING SALAD REALLOCATE: {reason}")
     try:
         req = urllib.request.Request(
@@ -230,10 +237,19 @@ def trigger_salad_reallocate(reason: str) -> None:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
-            log(f"IMDS reallocate response: {resp.status}")
+            log(f"IMDS reallocate accepted: HTTP {resp.status}")
+            return True
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        log(f"IMDS reallocate failed (HTTP {e.code}): {detail or e.reason} — continuing download.")
+        return False
     except Exception as e:
-        log(f"IMDS reallocate call failed (exiting so Salad restarts): {e}")
-    os._exit(1)
+        log(f"IMDS reallocate failed: {e} — continuing download.")
+        return False
 
 
 # ==============================================================================
@@ -241,7 +257,7 @@ def trigger_salad_reallocate(reason: str) -> None:
 # ==============================================================================
 def fetch_hf_repo_files(repo_id: str) -> List[str]:
     api_url = f"https://huggingface.co/api/models/{repo_id}"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.0"})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.2"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         meta = json.loads(resp.read().decode("utf-8"))
     return [s["rfilename"] for s in meta.get("siblings", []) if s.get("rfilename")]
@@ -324,7 +340,7 @@ def download_hf_file(
     total_bytes = 0
     try:
         head_req = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.0"}
+            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.2"}
         )
         with urllib.request.urlopen(head_req, timeout=20) as hresp:
             total_bytes = int(hresp.headers.get("Content-Length", "0"))
@@ -336,10 +352,11 @@ def download_hf_file(
         return dest
 
     set_phase(f"Downloading {dest.name} ({total_bytes / 1e9:.2f} GB)...")
-    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.2"})
     start_ts = time.time()
     last_log_ts = start_ts
     downloaded = 0
+    reallocate_attempted = False
     chunk_size = 8 * 1024 * 1024
 
     with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_dest, "wb") as out:
@@ -367,13 +384,16 @@ def download_hf_file(
                 if (
                     enforce_watchdog
                     and AUTO_REALLOCATE
+                    and not reallocate_attempted
                     and elapsed >= 35.0
                     and not nearly_done
                     and mb_s < MIN_DOWNLOAD_MBPS
                 ):
-                    trigger_salad_reallocate(
+                    reallocate_attempted = True
+                    if trigger_salad_reallocate(
                         f"Slow download speed ({mb_s:.1f} MB/s < {MIN_DOWNLOAD_MBPS:.1f} MB/s)"
-                    )
+                    ):
+                        raise RuntimeError("Reallocation requested due to slow download speed.")
 
     tmp_dest.replace(dest)
     total_elapsed = max(time.time() - start_ts, 0.1)
@@ -416,11 +436,10 @@ def ensure_cloakbrowser_ready() -> None:
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip()[:500] or f"pip exit {res.returncode}")
 
-        # Install common Chromium runtime libs quietly if missing
         subprocess.run(
             [
                 "bash",
-                "-lc",
+                "-c",
                 "apt-get update -qq && apt-get install -y -qq "
                 "libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 "
                 "libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 "
@@ -524,6 +543,14 @@ def stop_llama_server() -> None:
     RUNTIME["llama_log_fh"] = None
 
 
+def should_use_lazy_mode(ram_gib: float, gguf_path: Path) -> bool:
+    """Enables lazy mmap on 24 GiB RAM hosts; keeps 47-64 GiB RAM hosts resident in RAM."""
+    if ram_gib <= 0:
+        return True
+    gguf_gib = gguf_path.stat().st_size / (1024 ** 3) if gguf_path.exists() else 28.0
+    return ram_gib < max(36.0, gguf_gib + 12.0)
+
+
 def start_llama_server(
     gguf_path: Path,
     lora_path: Optional[Path],
@@ -538,7 +565,6 @@ def start_llama_server(
     log_fh = open(LLAMA_LOG_PATH, "w", encoding="utf-8")
     RUNTIME["llama_log_fh"] = log_fh
 
-    # Keep per_layer_token_embd (20B N-gram table) on CPU so active MoE layers + KV stay on GPU
     cmd = [
         llama_bin,
         "-m", str(gguf_path),
@@ -551,7 +577,7 @@ def start_llama_server(
         "--jinja",
         "-b", "2048",
         "-ub", "512",
-        "--parallel", "1",  # Required: Qwen4 + draft-mtp can crash with parallel > 1
+        "--parallel", "1",
     ]
 
     if "--flash-attn" in help_text:
@@ -560,8 +586,7 @@ def start_llama_server(
     if lora_path is not None and lora_path.exists():
         cmd.extend(["--lora", str(lora_path)])
 
-    # Use lazy mmap when container RAM is under 48 GB so the ~38 GB N-gram table never OOMs 24 GB RAM
-    use_lazy = ram_gib <= 0 or ram_gib < 48.0
+    use_lazy = should_use_lazy_mode(ram_gib, gguf_path)
     RUNTIME["lazy_mode_active"] = False
     if use_lazy and "--lazy-mode" in help_text:
         if "--load-mode" in help_text:
@@ -632,7 +657,6 @@ def bootstrap_worker() -> None:
             f"ctx_ladder={candidates} | min_free_vram={MIN_FREE_VRAM_MIB} MiB"
         )
 
-        # Install CloakBrowser concurrently in background so model download starts immediately
         if USE_CLOAKBROWSER:
             threading.Thread(target=ensure_cloakbrowser_ready, daemon=True).start()
 
@@ -659,7 +683,8 @@ def bootstrap_worker() -> None:
                     start_llama_server(gguf_path, lora_path, ctx, ram_gib, use_mtp=use_mtp)
                     _, post_used, post_free, post_total = gpu_vram_info()
                     log(
-                        f"llama-server healthy at CTX={ctx:,} (MTP={RUNTIME['mtp_active']}) | "
+                        f"llama-server healthy at CTX={ctx:,} (MTP={RUNTIME['mtp_active']}, "
+                        f"LAZY={RUNTIME['lazy_mode_active']}) | "
                         f"used={post_used} MiB free={post_free} MiB total={post_total} MiB"
                     )
                     if post_total > 0 and idx < len(candidates) - 1 and post_free < MIN_FREE_VRAM_MIB:
@@ -842,14 +867,29 @@ def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
         if not os.path.isdir(cwd):
             return f"[error] Working directory does not exist: {cwd}", True
         try:
-            res = subprocess.run(
-                ["bash", "-lc", cmd],
+            proc = subprocess.Popen(
+                ["bash", "-c", cmd],
                 cwd=cwd,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
+                start_new_session=True,
             )
+            try:
+                out_txt, err_txt = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=3)
+                except Exception:
+                    pass
+                return f"[error] Command timed out after {timeout}s", True
+
+            res = SimpleNamespace(returncode=proc.returncode, stdout=out_txt, stderr=err_txt)
             header = f"[exit_code={res.returncode}]\n"
             body = ((res.stdout or "") + (f"\n[stderr]\n{res.stderr}" if res.stderr else "")).strip()
             body_limit = max(200, MCP_MAX_OUTPUT_CHARS - len(header))
@@ -857,8 +897,6 @@ def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
                 body, body_limit, "narrow output with head, tail, grep, or sed"
             )
             return header + body, (res.returncode != 0)
-        except subprocess.TimeoutExpired:
-            return f"[error] Command timed out after {timeout}s", True
         except Exception as e:
             return f"[error] {e}", True
 
@@ -965,9 +1003,11 @@ def detect_degenerate_loop(buffer: str) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config: keepalive={SSE_KEEPALIVE_SEC:.1f}s | mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | "
+        f"Config v2.2: queue_maxsize={SSE_QUEUE_MAXSIZE} | keepalive={SSE_KEEPALIVE_SEC:.1f}s | "
+        f"read_timeout={UPSTREAM_READ_TIMEOUT:.0f}s | mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | "
         f"repair_lora={USE_REPAIR_LORA} | mtp={ENABLE_MTP} | loop_breaker={ENABLE_LOOP_BREAKER} | "
-        f"think_budget={THINK_HARD_BUDGET} | cloakbrowser={USE_CLOAKBROWSER}"
+        f"loopguard={USE_LOOPGUARD_TEMPLATE} | think_budget={THINK_HARD_BUDGET} | "
+        f"cloakbrowser={USE_CLOAKBROWSER}"
     )
     threading.Thread(target=bootstrap_worker, daemon=True).start()
     yield
@@ -1007,6 +1047,7 @@ async def root() -> JSONResponse:
     return JSONResponse(
         {
             "service": "salad-qwen4-mcp",
+            "version": "2.2.0",
             "ready": RUNTIME["ready"],
             "phase": RUNTIME["phase"],
             "gpu_profile": RUNTIME["gpu_profile"],
@@ -1023,7 +1064,9 @@ async def root() -> JSONResponse:
             "model": RUNTIME["served_model"],
             "think_model": RUNTIME["think_model"],
             "ctx": RUNTIME["chosen_ctx"],
+            "sse_queue_maxsize": SSE_QUEUE_MAXSIZE,
             "sse_keepalive_sec": SSE_KEEPALIVE_SEC,
+            "upstream_read_timeout": UPSTREAM_READ_TIMEOUT,
             "mcp_max_output_chars": MCP_MAX_OUTPUT_CHARS,
         }
     )
@@ -1045,6 +1088,7 @@ async def health() -> JSONResponse:
         status_code=200,
         content={
             "status": "ok",
+            "version": "2.2.0",
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
             "variant": RUNTIME["variant"],
@@ -1052,6 +1096,9 @@ async def health() -> JSONResponse:
             "think_model": RUNTIME["think_model"],
             "ctx": RUNTIME["chosen_ctx"],
             "mtp_active": RUNTIME["mtp_active"],
+            "lazy_mode_active": RUNTIME["lazy_mode_active"],
+            "sse_queue_maxsize": SSE_QUEUE_MAXSIZE,
+            "sse_keepalive_sec": SSE_KEEPALIVE_SEC,
             "browser_ready": RUNTIME["browser_ready"],
         },
     )
@@ -1090,7 +1137,6 @@ def _prepare_qwen4_payload(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         ctk.setdefault("preserve_thinking", True)
     body["chat_template_kwargs"] = ctk
 
-    # Apply Qwen4 model-card safe defaults when client did not specify them
     body.setdefault("repeat_penalty", 1.0)
     body.setdefault("top_k", 20)
     if use_think:
@@ -1106,21 +1152,20 @@ def _prepare_qwen4_payload(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     else:
         body.setdefault("temperature", 0.7)
         body.setdefault("top_p", 0.80)
-        body.setdefault("presence_penalty", 1.5)
+        body.setdefault("presence_penalty", 0.5 if body.get("tools") else 1.5)
 
-    if USE_LOOPGUARD_TEMPLATE and isinstance(body.get("messages"), list):
+    if USE_LOOPGUARD_TEMPLATE and isinstance(body.get("messages"), list) and body.get("tools"):
         msgs = body["messages"]
-        if body.get("tools"):
-            guard = (
-                "When using tools, emit concise tool calls directly without repeating prior output, "
-                "and keep reasoning brief so execution completes cleanly in one turn."
-            )
-            if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
-                existing = str(msgs[0].get("content") or "")
-                if guard not in existing:
-                    msgs[0] = {**msgs[0], "content": (existing + "\n\n" + guard).strip()}
-            else:
-                body["messages"] = [{"role": "system", "content": guard}] + msgs
+        guard = (
+            "Continue chaining tool calls until the task is completely finished. "
+            "Do not stop after a single tool result unless you need user input."
+        )
+        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+            existing = str(msgs[0].get("content") or "")
+            if guard not in existing:
+                msgs[0] = {**msgs[0], "content": (existing + "\n\n" + guard).strip()}
+        else:
+            body["messages"] = [{"role": "system", "content": guard}] + msgs
 
     return body, use_think
 
@@ -1134,10 +1179,18 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     raw_body = await request.json()
     body, use_think = _prepare_qwen4_payload(raw_body)
     has_tools = bool(body.get("tools"))
+    n_msgs = len(body.get("messages") or [])
+    last_role = body["messages"][-1].get("role") if n_msgs else "none"
+    req_id = uuid.uuid4().hex[:6]
 
     upstream_url = f"http://127.0.0.1:{INTERNAL_LLAMA_PORT}/v1/chat/completions"
     stream = bool(body.get("stream", False))
-    timeout = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+    timeout = httpx.Timeout(connect=10.0, read=UPSTREAM_READ_TIMEOUT, write=30.0, pool=10.0)
+
+    log(
+        f"[{req_id}] Turn start (stream={stream}, think={use_think}, "
+        f"tools={has_tools}, msgs={n_msgs}, last_role={last_role})"
+    )
 
     if not stream:
         t0 = time.time()
@@ -1145,7 +1198,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.post(upstream_url, json=body)
             log(
-                f"Turn done (non-stream, think={use_think}, tools={has_tools}) "
+                f"[{req_id}] Turn done (non-stream, think={use_think}, tools={has_tools}) "
                 f"http={resp.status_code} elapsed={time.time() - t0:.1f}s"
             )
             return Response(
@@ -1154,13 +1207,17 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 media_type=resp.headers.get("content-type", "application/json"),
             )
         except Exception as e:
+            log(f"[{req_id}] Non-stream upstream error: {e}")
             raise HTTPException(status_code=502, detail=f"Upstream llama-server error: {e}")
 
     async def iter_upstream():
         client = httpx.AsyncClient(timeout=timeout)
-        queue: asyncio.Queue = asyncio.Queue(maxsize=64)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=SSE_QUEUE_MAXSIZE)
         sentinel = object()
         t0 = time.time()
+
+        async def _enqueue(payload: bytes) -> None:
+            await asyncio.wait_for(queue.put(payload), timeout=30.0)
 
         async def pump() -> None:
             resp: Optional[httpx.Response] = None
@@ -1168,8 +1225,10 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             saw_content = False
             saw_reasoning = False
             saw_tool_calls = False
+            saw_done = False
             finish_reason = "unknown"
             loop_tripped = False
+            ttft: Optional[float] = None
 
             try:
                 req = client.build_request("POST", upstream_url, json=body)
@@ -1177,15 +1236,16 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 if resp.status_code != 200:
                     err_bytes = await resp.aread()
                     err_text = err_bytes.decode("utf-8", errors="replace")[:2000]
-                    log(f"Upstream llama-server HTTP {resp.status_code}: {err_text}")
+                    log(f"[{req_id}] Upstream llama-server HTTP {resp.status_code}: {err_text}")
                     err_payload = {
                         "error": {
                             "message": err_text or f"Upstream HTTP {resp.status_code}",
                             "code": resp.status_code,
                         }
                     }
-                    await queue.put(f"data: {json.dumps(err_payload)}\n\n".encode("utf-8"))
-                    await queue.put(b"data: [DONE]\n\n")
+                    await _enqueue(f"data: {json.dumps(err_payload)}\n\n".encode("utf-8"))
+                    await _enqueue(b"data: [DONE]\n\n")
+                    saw_done = True
                     return
 
                 event_lines: List[str] = []
@@ -1199,7 +1259,9 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                         for el in raw_frame.splitlines():
                             if el.startswith("data: "):
                                 data_str = el[6:].strip()
-                                if data_str and data_str != "[DONE]":
+                                if data_str == "[DONE]":
+                                    saw_done = True
+                                elif data_str:
                                     try:
                                         obj = json.loads(data_str)
                                         ch = (obj.get("choices") or [{}])[0]
@@ -1208,66 +1270,85 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                                             finish_reason = str(ch["finish_reason"])
                                         if delta.get("tool_calls"):
                                             saw_tool_calls = True
+                                            if ttft is None:
+                                                ttft = time.time() - t0
                                         if delta.get("reasoning_content"):
                                             saw_reasoning = True
+                                            if ttft is None:
+                                                ttft = time.time() - t0
                                             text_buf = (text_buf + str(delta["reasoning_content"]))[-2000:]
                                         if delta.get("content"):
                                             saw_content = True
+                                            if ttft is None:
+                                                ttft = time.time() - t0
                                             text_buf = (text_buf + str(delta["content"]))[-2000:]
                                     except Exception:
                                         pass
 
-                        await queue.put((raw_frame + "\n\n").encode("utf-8"))
+                        await _enqueue((raw_frame + "\n\n").encode("utf-8"))
 
                         if ENABLE_LOOP_BREAKER and not saw_tool_calls and detect_degenerate_loop(text_buf):
                             loop_tripped = True
                             finish_reason = "loop_breaker"
-                            log("[LOOP_BREAKER] Degenerate repetition detected; terminating stream cleanly.")
+                            log(f"[{req_id}] [LOOP_BREAKER] Degenerate repetition detected; closing stream.")
                             stop_chunk = {
-                                "id": f"chatcmpl-loop-{uuid.uuid4().hex[:8]}",
+                                "id": f"chatcmpl-loop-{req_id}",
                                 "object": "chat.completion.chunk",
                                 "created": int(time.time()),
                                 "model": RUNTIME["served_model"],
                                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                             }
-                            await queue.put(f"data: {json.dumps(stop_chunk)}\n\n".encode("utf-8"))
-                            await queue.put(b"data: [DONE]\n\n")
+                            await _enqueue(f"data: {json.dumps(stop_chunk)}\n\n".encode("utf-8"))
+                            await _enqueue(b"data: [DONE]\n\n")
+                            saw_done = True
                             return
                     else:
                         event_lines.append(line)
 
                 if event_lines:
-                    await queue.put(("\n".join(event_lines) + "\n\n").encode("utf-8"))
+                    if any(el.strip() == "data: [DONE]" for el in event_lines):
+                        saw_done = True
+                    await _enqueue(("\n".join(event_lines) + "\n\n").encode("utf-8"))
+
+                if not saw_done:
+                    await _enqueue(b"data: [DONE]\n\n")
+                    saw_done = True
             except asyncio.CancelledError:
                 finish_reason = "client_cancelled"
                 raise
+            except asyncio.TimeoutError:
+                finish_reason = "queue_backpressure_timeout"
+                log(f"[{req_id}] SSE queue backpressure timeout (client stopped reading).")
             except Exception as e:
                 finish_reason = "stream_error"
-                log(f"Upstream llama-server stream error: {e}")
+                log(f"[{req_id}] Upstream llama-server stream error: {e}")
                 err_payload = {
                     "error": {"message": f"Upstream llama-server error: {e}", "type": "upstream_error"}
                 }
-                await queue.put(f"data: {json.dumps(err_payload)}\n\n".encode("utf-8"))
-                await queue.put(b"data: [DONE]\n\n")
+                try:
+                    await _enqueue(f"data: {json.dumps(err_payload)}\n\n".encode("utf-8"))
+                    await _enqueue(b"data: [DONE]\n\n")
+                except Exception:
+                    pass
             finally:
+                ttft_s = f"{ttft:.1f}s" if ttft is not None else "none"
                 log(
-                    f"Turn done (think={use_think}, tools={has_tools}) "
-                    f"finish={finish_reason} content={saw_content} reasoning={saw_reasoning} "
-                    f"tool_calls={saw_tool_calls} loop_breaker={loop_tripped} "
-                    f"elapsed={time.time() - t0:.1f}s"
+                    f"[{req_id}] Turn done (think={use_think}, tools={has_tools}) "
+                    f"finish={finish_reason} ttft={ttft_s} content={saw_content} "
+                    f"reasoning={saw_reasoning} tool_calls={saw_tool_calls} "
+                    f"loop_breaker={loop_tripped} elapsed={time.time() - t0:.1f}s"
                 )
                 if resp is not None:
                     await resp.aclose()
                 await client.aclose()
-                while True:
+                if finish_reason != "client_cancelled":
                     try:
                         queue.put_nowait(sentinel)
-                        break
                     except asyncio.QueueFull:
                         try:
-                            queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
+                            await asyncio.wait_for(queue.put(sentinel), timeout=10.0)
+                        except Exception:
+                            log(f"[{req_id}] Queue remained full on close; skipped sentinel.")
 
         pump_task = asyncio.create_task(pump())
         try:
@@ -1328,7 +1409,7 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
                 "result": {
                     "protocolVersion": client_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.0.0"},
+                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.2.0"},
                 },
             },
             str(uuid.uuid4()),
@@ -1343,7 +1424,16 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
     if method == "tools/call":
         tool_name = str(params.get("name", ""))
         tool_args = params.get("arguments") or {}
+        t_mcp = time.time()
+        target_hint = str(
+            tool_args.get("command") or tool_args.get("path") or tool_args.get("url") or ""
+        )[:80].replace("\n", " ")
+        log(f"MCP start tool={tool_name} target={target_hint!r}")
         output, is_err = await asyncio.to_thread(execute_mcp_tool, tool_name, tool_args)
+        log(
+            f"MCP done tool={tool_name} is_err={is_err} chars={len(output)} "
+            f"elapsed_ms={(time.time() - t_mcp) * 1000:.0f}"
+        )
         return (
             {
                 "jsonrpc": "2.0",
