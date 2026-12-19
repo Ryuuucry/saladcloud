@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + CloakBrowser (v2.2).
+"""salad_server.py — mradermacher/GLM-4.7-Flash-heretic-i1-GGUF + MCP + CloakBrowser (v3.0-glm).
 
-Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB) and RTX 3090/4090 (24 GB):
-- Supports all 19 Qwen 4 env vars (Repair LoRA, MTP, LoopGuard, MCP workspace, CloakBrowser)
-- SSE Queue maxsize=512 (env SSE_QUEUE_MAXSIZE), 30s put timeout, non-dropping sentinel close
-- 120s upstream read timeout (env UPSTREAM_READ_TIMEOUT) + Turn start / TTFT / Turn done logs
-- MCP start/done latency logging + bash -c with start_new_session/killpg on timeout
-- Non-crashing IMDS reallocate (never os._exit(1) on HTTP 500) + smart lazy-mmap RAM threshold
+Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), and 48 GB+ GPUs:
+- Targets mradermacher/GLM-4.7-Flash-heretic-i1-GGUF (30B-A3B MoE, uncensored)
+- Auto GPU-aware i1-GGUF selection (IQ4_XS on 24 GB, Q4_K_M on 32 GB, Q6_K on 48 GB+) + context ladder
+- Exposes fast (`glm-4.7-flash`) and preserved-thinking (`glm-4.7-flash-think`) OpenAI /v1 aliases
+- Z.ai / Unsloth recommended GLM-4.7 sampling (temp 0.7/top_p 1.0 tools, 1.0/0.95 general, min_p 0.01, repeat_penalty 1.0)
+- Uvicorn timeout_keep_alive=120, SSE Queue maxsize=512, 30s put timeout, non-dropping sentinel close
+- 120s upstream read timeout + Turn start / TTFT / Turn done + MCP start/done latency logging
+- Safe bash -c execution with start_new_session/killpg + 12,000-char head+tail output capping
+- Non-crashing IMDS reallocate (never os._exit(1) on HTTP 500)
 """
 
 import asyncio
@@ -35,7 +38,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 
 # ==============================================================================
-# Configuration (Matches All 19 SaladCloud Environment Variables + Optional Tuning)
+# Configuration (SaladCloud Environment Variables)
 # ==============================================================================
 def env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
@@ -59,20 +62,15 @@ INTERNAL_LLAMA_PORT = int(os.getenv("INTERNAL_LLAMA_PORT", "8081"))
 API_KEY = os.getenv("API_KEY", "").strip()
 MCP_TOKEN = os.getenv("MCP_TOKEN", "").strip()
 
-HF_REPO = os.getenv("HF_REPO", "AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF").strip()
+HF_REPO = os.getenv("HF_REPO", "mradermacher/GLM-4.7-Flash-heretic-i1-GGUF").strip()
 RAW_VARIANT = os.getenv("VARIANT", "auto").strip()
-MODEL_ALIAS = os.getenv("MODEL_ALIAS", "qwen4-35b-a3b").strip()
+MODEL_ALIAS = os.getenv("MODEL_ALIAS", "glm-4.7-flash").strip()
 THINK_ALIAS = f"{MODEL_ALIAS}-think"
 
-USE_REPAIR_LORA = env_bool("USE_REPAIR_LORA", True)
-REPAIR_LORA_FILE = os.getenv(
-    "REPAIR_LORA_FILE", "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf"
-).strip()
-ENABLE_MTP = env_bool("ENABLE_MTP", False)
-MTP_DRAFT_MAX = max(1, int(os.getenv("MTP_DRAFT_MAX", "2")))
 CLEAN_OLD_MODELS = env_bool("CLEAN_OLD_MODELS", True)
 ENABLE_LOOP_BREAKER = env_bool("ENABLE_LOOP_BREAKER", False)
-USE_LOOPGUARD_TEMPLATE = env_bool("USE_LOOPGUARD_TEMPLATE", False)
+FORCE_REPEAT_PENALTY_ONE = env_bool("FORCE_REPEAT_PENALTY_ONE", True)
+KV_CACHE_TYPE = os.getenv("KV_CACHE_TYPE", "").strip()  # Optional, e.g. "q8_0"
 
 ENABLE_WORKSPACE_MCP = env_bool("ENABLE_WORKSPACE_MCP", True)
 USE_CLOAKBROWSER = env_bool("USE_CLOAKBROWSER", True)
@@ -81,11 +79,11 @@ CLOAKBROWSER_HUMANIZE = env_bool("CLOAKBROWSER_HUMANIZE", True)
 CLOAKBROWSER_GEOIP = env_bool("CLOAKBROWSER_GEOIP", False)
 INSTALL_BROWSER = env_bool("INSTALL_BROWSER", True)
 
-THINK_HARD_BUDGET = max(0, int(os.getenv("THINK_HARD_BUDGET", "1024")))
 SSE_KEEPALIVE_SEC = env_float(("KEEPALIVE_INTERVAL", "SSE_KEEPALIVE_SEC"), 10.0)
 SSE_QUEUE_MAXSIZE = max(64, int(os.getenv("SSE_QUEUE_MAXSIZE", "512")))
 UPSTREAM_READ_TIMEOUT = env_float(("UPSTREAM_READ_TIMEOUT",), 120.0)
-MIN_FREE_VRAM_MIB = int(os.getenv("MIN_FREE_VRAM_MIB", "600"))
+UVICORN_KEEPALIVE_SEC = max(15, int(os.getenv("UVICORN_KEEPALIVE_SEC", "120")))
+MIN_FREE_VRAM_MIB = int(os.getenv("MIN_FREE_VRAM_MIB", "800"))
 
 AUTO_REALLOCATE = env_bool("AUTO_REALLOCATE", True)
 MIN_DOWNLOAD_MBPS = float(os.getenv("MIN_DOWNLOAD_MBPS", "15.0"))
@@ -114,10 +112,7 @@ RUNTIME: Dict[str, Any] = {
     "gpu_profile": None,
     "variant": None,
     "gguf_path": None,
-    "lora_path": None,
     "chosen_ctx": None,
-    "mtp_active": False,
-    "lazy_mode_active": False,
     "browser_ready": False,
     "browser_error": None,
     "served_model": MODEL_ALIAS,
@@ -199,30 +194,31 @@ def disk_free_gb(path: Path) -> float:
         return 0.0
 
 
-def select_gpu_profile(gpu_name: str, total_mib: int, free_disk_gb: float) -> Dict[str, Any]:
-    """Picks Qwen4 GSQ variant & context ladder for RTX 5090 (32 GB), 3090 (24 GB), or 48 GB+."""
+def select_gpu_profile(gpu_name: str, total_mib: int) -> Dict[str, Any]:
+    """Picks GLM-4.7-Flash-heretic i1-GGUF quant & context ladder by GPU VRAM."""
     low = gpu_name.lower()
 
     if total_mib >= 44000:
-        default_var = "Q4_K_M-GSQ" if free_disk_gb >= 45.0 else "IQ3_S-GSQ"
         return {
             "profile": "gpu-48gb+",
-            "ctx_candidates": [262144, 196608, 131072, 65536, 32768],
-            "default_variant": default_var,
+            "ctx_candidates": [196608, 131072, 98304, 65536, 32768],
+            "variant_priority": ["i1-Q6_K", "i1-Q5_K_M", "i1-Q4_K_M", "Q4_K_M"],
         }
 
     if "5090" in low or (28000 <= total_mib < 44000):
-        default_var = "IQ4_XS-GSQ" if free_disk_gb >= 42.0 else "IQ3_S-GSQ"
+        # Q4_K_M (~18.3 GB) fits 32 GB VRAM with huge headroom for 98K-131K context & fast boot.
+        # Set VARIANT=Q5_K_M or VARIANT=Q6_K in env vars if you prefer higher precision.
         return {
             "profile": "rtx-5090-32gb",
             "ctx_candidates": [131072, 98304, 65536, 49152, 32768],
-            "default_variant": default_var,
+            "variant_priority": ["i1-Q4_K_M", "Q4_K_M", "i1-Q4_K_S", "i1-IQ4_XS"],
         }
 
+    # RTX 3090 / 4090 (24 GB): IQ4_XS (~16.3 GB) leaves generous VRAM for 65K context
     return {
         "profile": "rtx-3090-24gb",
         "ctx_candidates": [65536, 49152, 32768, 16384],
-        "default_variant": "IQ3_S-GSQ",
+        "variant_priority": ["i1-IQ4_XS", "IQ4_XS", "i1-Q4_K_S", "i1-Q4_K_M", "Q4_K_M"],
     }
 
 
@@ -253,65 +249,68 @@ def trigger_salad_reallocate(reason: str) -> bool:
 
 
 # ==============================================================================
-# Hugging Face Model & Repair LoRA Download with Speed Watchdog
+# Hugging Face GGUF Resolver & Downloader (mradermacher i1-GGUF aware)
 # ==============================================================================
 def fetch_hf_repo_files(repo_id: str) -> List[str]:
     api_url = f"https://huggingface.co/api/models/{repo_id}"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.2"})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-glm47-server/3.0"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         meta = json.loads(resp.read().decode("utf-8"))
     return [s["rfilename"] for s in meta.get("siblings", []) if s.get("rfilename")]
 
 
-def resolve_hf_model_and_lora(repo_id: str, variant: str) -> Tuple[str, Optional[str]]:
-    files = fetch_hf_repo_files(repo_id)
+def match_gguf_from_files(files: List[str], variant_candidates: List[str]) -> str:
     ggufs = [
         f
         for f in files
         if f.endswith(".gguf")
         and "mmproj" not in f.lower()
+        and "imatrix" not in f.lower()
         and "lora" not in f.lower()
-        and "dflash" not in f.lower()
-        and "mtp" not in f.lower()
     ]
     if not ggufs:
-        raise RuntimeError(f"No model .gguf files found in {repo_id}")
+        raise RuntimeError("No model .gguf files found in repository.")
 
-    vlow = variant.lower()
-    exact = [f for f in ggufs if vlow in f.lower()]
-    if not exact and "-" in vlow:
-        base_q = vlow.split("-", 1)[0]
-        exact = [f for f in ggufs if base_q in f.lower() and "gsq" in f.lower()]
-        if not exact:
-            exact = [f for f in ggufs if base_q in f.lower()]
-
-    if exact:
-        exact.sort(
-            key=lambda name: ("-00001-of-" in name, "v6" not in name.lower(), len(name), name)
+    def _sort_key(name: str) -> Tuple[bool, bool, int, str]:
+        low = name.lower()
+        return (
+            "-00001-of-" in low or "-00002-of-" in low,  # Prefer single-file GGUFs
+            ".i1-" not in low,                           # Prefer i1 imatrix quants
+            len(name),
+            name,
         )
-        model_file = exact[0]
-    else:
-        log(
-            f"WARNING: Variant '{variant}' not matched in {repo_id}; falling back to IQ3_S or first GGUF."
-        )
-        fallback = [f for f in ggufs if "iq3_s" in f.lower()] or sorted(ggufs)
-        model_file = fallback[0]
 
-    lora_file: Optional[str] = None
-    if USE_REPAIR_LORA:
-        lora_matches = [f for f in files if f.lower().endswith(REPAIR_LORA_FILE.lower())]
-        if not lora_matches:
-            lora_matches = [
-                f
-                for f in files
-                if "repair" in f.lower() and "lora" in f.lower() and f.endswith(".gguf")
-            ]
-        if lora_matches:
-            lora_file = sorted(lora_matches)[0]
-        else:
-            log("WARNING: USE_REPAIR_LORA=true but no Repair LoRA .gguf was found in HF_REPO.")
+    for raw_v in variant_candidates:
+        v = raw_v.strip().lower()
+        if not v:
+            continue
+        # Exact suffix/token match first (avoids matching IQ4_XS when asking for Q4_K_M)
+        exact = [
+            f
+            for f in ggufs
+            if f.lower().endswith(f"-{v}.gguf")
+            or f.lower().endswith(f".{v}.gguf")
+            or f.lower().endswith(f"i1-{v}.gguf")
+        ]
+        if exact:
+            exact.sort(key=_sort_key)
+            return exact[0]
+        # Broader substring match
+        loose = [f for f in ggufs if v in f.lower()]
+        if loose:
+            loose.sort(key=_sort_key)
+            return loose[0]
 
-    return model_file, lora_file
+    # Last-resort fallback: prefer IQ4_XS or Q4_K_M
+    for fb in ("iq4_xs", "q4_k_m", "q4_k_s"):
+        matches = [f for f in ggufs if fb in f.lower()]
+        if matches:
+            matches.sort(key=_sort_key)
+            log(f"WARNING: Requested variants {variant_candidates} not matched; falling back to {matches[0]}")
+            return matches[0]
+
+    ggufs.sort(key=_sort_key)
+    return ggufs[0]
 
 
 def cleanup_old_models(cache_dir: Path, keep_names: List[str]) -> None:
@@ -340,7 +339,7 @@ def download_hf_file(
     total_bytes = 0
     try:
         head_req = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.2"}
+            url, method="HEAD", headers={"User-Agent": "salad-glm47-server/3.0"}
         )
         with urllib.request.urlopen(head_req, timeout=20) as hresp:
             total_bytes = int(hresp.headers.get("Content-Length", "0"))
@@ -352,7 +351,7 @@ def download_hf_file(
         return dest
 
     set_phase(f"Downloading {dest.name} ({total_bytes / 1e9:.2f} GB)...")
-    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "salad-glm47-server/3.0"})
     start_ts = time.time()
     last_log_ts = start_ts
     downloaded = 0
@@ -501,7 +500,7 @@ def run_cloakbrowser_fetch(url: str, wait_ms: int = 1500) -> Tuple[str, bool]:
 
 
 # ==============================================================================
-# llama-server Flag Detection, Launcher & VRAM Probing
+# llama-server Launcher (GLM-4.7-Flash Full-GPU + Jinja Tool Calling)
 # ==============================================================================
 def find_llama_server_bin() -> str:
     for candidate in [
@@ -543,21 +542,7 @@ def stop_llama_server() -> None:
     RUNTIME["llama_log_fh"] = None
 
 
-def should_use_lazy_mode(ram_gib: float, gguf_path: Path) -> bool:
-    """Enables lazy mmap on 24 GiB RAM hosts; keeps 47-64 GiB RAM hosts resident in RAM."""
-    if ram_gib <= 0:
-        return True
-    gguf_gib = gguf_path.stat().st_size / (1024 ** 3) if gguf_path.exists() else 28.0
-    return ram_gib < max(36.0, gguf_gib + 12.0)
-
-
-def start_llama_server(
-    gguf_path: Path,
-    lora_path: Optional[Path],
-    ctx_size: int,
-    ram_gib: float,
-    use_mtp: bool,
-) -> None:
+def start_llama_server(gguf_path: Path, ctx_size: int) -> None:
     stop_llama_server()
     llama_bin = find_llama_server_bin()
     help_text = probe_llama_help(llama_bin)
@@ -572,37 +557,24 @@ def start_llama_server(
         "--host", "127.0.0.1",
         "--port", str(INTERNAL_LLAMA_PORT),
         "-ngl", "99",
-        "-ot", "per_layer_token_embd=CPU",
         "-c", str(ctx_size),
         "--jinja",
         "-b", "2048",
         "-ub", "512",
         "--parallel", "1",
+        "--temp", "0.7",
+        "--top-p", "1.0",
+        "--min-p", "0.01",
+        "--repeat-penalty", "1.0",
     ]
 
     if "--flash-attn" in help_text:
         cmd.extend(["--flash-attn", "on"])
 
-    if lora_path is not None and lora_path.exists():
-        cmd.extend(["--lora", str(lora_path)])
+    if KV_CACHE_TYPE and "-ctk" in help_text and "-ctv" in help_text:
+        cmd.extend(["-ctk", KV_CACHE_TYPE, "-ctv", KV_CACHE_TYPE])
 
-    use_lazy = should_use_lazy_mode(ram_gib, gguf_path)
-    RUNTIME["lazy_mode_active"] = False
-    if use_lazy and "--lazy-mode" in help_text:
-        if "--load-mode" in help_text:
-            cmd.extend(["--load-mode", "mmap"])
-        cmd.extend(["--lazy-mode", "on"])
-        RUNTIME["lazy_mode_active"] = True
-
-    RUNTIME["mtp_active"] = False
-    if use_mtp and "--spec-type" in help_text:
-        cmd.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(MTP_DRAFT_MAX)])
-        RUNTIME["mtp_active"] = True
-
-    log(
-        f"Launching llama-server (CTX={ctx_size:,}, MTP={RUNTIME['mtp_active']}, "
-        f"LAZY={RUNTIME['lazy_mode_active']}): {' '.join(cmd)}"
-    )
+    log(f"Launching llama-server (CTX={ctx_size:,}): {' '.join(cmd)}")
     proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
     RUNTIME["llama_proc"] = proc
 
@@ -632,13 +604,13 @@ def bootstrap_worker() -> None:
         gpu_name, used_mib, free_mib, total_mib = gpu_vram_info()
         ram_gib = system_ram_gib()
         free_gb = disk_free_gb(MODEL_CACHE_DIR)
-        profile = select_gpu_profile(gpu_name, total_mib, free_gb)
+        profile = select_gpu_profile(gpu_name, total_mib)
 
         candidates = list(CTX_OVERRIDE) if CTX_OVERRIDE else list(profile["ctx_candidates"])
-        effective_variant = (
-            profile["default_variant"]
+        variant_list = (
+            list(profile["variant_priority"])
             if (not RAW_VARIANT or RAW_VARIANT.lower() == "auto")
-            else RAW_VARIANT
+            else [RAW_VARIANT] + list(profile["variant_priority"])
         )
 
         RUNTIME["gpu_name"] = gpu_name
@@ -646,64 +618,53 @@ def bootstrap_worker() -> None:
         RUNTIME["ram_total_gib"] = round(ram_gib, 1)
         RUNTIME["disk_free_gb"] = round(free_gb, 1)
         RUNTIME["gpu_profile"] = profile["profile"]
-        RUNTIME["variant"] = effective_variant
 
         log(
             f"Hardware: {gpu_name} (VRAM {free_mib}/{total_mib} MiB free) | "
             f"RAM={ram_gib:.1f} GiB | DiskFree={free_gb:.1f} GB"
         )
-        log(
-            f"Profile={profile['profile']} | variant={effective_variant} | "
-            f"ctx_ladder={candidates} | min_free_vram={MIN_FREE_VRAM_MIB} MiB"
-        )
 
         if USE_CLOAKBROWSER:
             threading.Thread(target=ensure_cloakbrowser_ready, daemon=True).start()
 
-        model_rfile, lora_rfile = resolve_hf_model_and_lora(HF_REPO, effective_variant)
-        cleanup_old_models(MODEL_CACHE_DIR, [model_rfile, lora_rfile or ""])
+        repo_files = fetch_hf_repo_files(HF_REPO)
+        model_rfile = match_gguf_from_files(repo_files, variant_list)
+        RUNTIME["variant"] = os.path.basename(model_rfile)
 
+        log(
+            f"Profile={profile['profile']} | repo={HF_REPO} | file={model_rfile} | "
+            f"ctx_ladder={candidates} | min_free_vram={MIN_FREE_VRAM_MIB} MiB"
+        )
+
+        cleanup_old_models(MODEL_CACHE_DIR, [model_rfile])
         gguf_path = download_hf_file(HF_REPO, model_rfile, MODEL_CACHE_DIR, enforce_watchdog=True)
         RUNTIME["gguf_path"] = str(gguf_path)
 
-        lora_path: Optional[Path] = None
-        if lora_rfile:
-            lora_path = download_hf_file(
-                HF_REPO, lora_rfile, MODEL_CACHE_DIR, enforce_watchdog=False
-            )
-            RUNTIME["lora_path"] = str(lora_path)
-
         last_err: Optional[Exception] = None
-        mtp_modes = [True, False] if ENABLE_MTP else [False]
-
-        for use_mtp in mtp_modes:
-            for idx, ctx in enumerate(candidates):
-                set_phase(f"Loading {gguf_path.name} (CTX={ctx:,}, MTP={use_mtp})...")
-                try:
-                    start_llama_server(gguf_path, lora_path, ctx, ram_gib, use_mtp=use_mtp)
-                    _, post_used, post_free, post_total = gpu_vram_info()
+        for idx, ctx in enumerate(candidates):
+            set_phase(f"Loading {gguf_path.name} (CTX={ctx:,})...")
+            try:
+                start_llama_server(gguf_path, ctx)
+                _, post_used, post_free, post_total = gpu_vram_info()
+                log(
+                    f"llama-server healthy at CTX={ctx:,} | "
+                    f"used={post_used} MiB free={post_free} MiB total={post_total} MiB"
+                )
+                if post_total > 0 and idx < len(candidates) - 1 and post_free < MIN_FREE_VRAM_MIB:
                     log(
-                        f"llama-server healthy at CTX={ctx:,} (MTP={RUNTIME['mtp_active']}, "
-                        f"LAZY={RUNTIME['lazy_mode_active']}) | "
-                        f"used={post_used} MiB free={post_free} MiB total={post_total} MiB"
+                        f"Free VRAM ({post_free} MiB) below safety margin "
+                        f"({MIN_FREE_VRAM_MIB} MiB); stepping down context..."
                     )
-                    if post_total > 0 and idx < len(candidates) - 1 and post_free < MIN_FREE_VRAM_MIB:
-                        log(
-                            f"Free VRAM ({post_free} MiB) below safety margin "
-                            f"({MIN_FREE_VRAM_MIB} MiB); stepping down context..."
-                        )
-                        stop_llama_server()
-                        continue
+                    stop_llama_server()
+                    continue
 
-                    RUNTIME["chosen_ctx"] = ctx
-                    RUNTIME["ready"] = True
-                    set_phase("ready")
-                    return
-                except Exception as e:
-                    last_err = e
-                    log(f"Launch failed (CTX={ctx:,}, MTP={use_mtp}): {e}")
-            if use_mtp:
-                log("Retrying context ladder with MTP disabled...")
+                RUNTIME["chosen_ctx"] = ctx
+                RUNTIME["ready"] = True
+                set_phase("ready")
+                return
+            except Exception as e:
+                last_err = e
+                log(f"Launch failed (CTX={ctx:,}): {e}")
 
         raise RuntimeError(f"All launch attempts failed. Last error: {last_err}")
     except Exception as e:
@@ -981,7 +942,7 @@ def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
 
 
 # ==============================================================================
-# Conservative Stream Loop Breaker (Avoids False Positives on Tool Calls / Code)
+# Conservative Stream Loop Breaker
 # ==============================================================================
 def detect_degenerate_loop(buffer: str) -> bool:
     """Returns True only if the tail repeats the exact same >=64-char chunk 4 times in a row."""
@@ -1003,10 +964,10 @@ def detect_degenerate_loop(buffer: str) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config v2.2: queue_maxsize={SSE_QUEUE_MAXSIZE} | keepalive={SSE_KEEPALIVE_SEC:.1f}s | "
-        f"read_timeout={UPSTREAM_READ_TIMEOUT:.0f}s | mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | "
-        f"repair_lora={USE_REPAIR_LORA} | mtp={ENABLE_MTP} | loop_breaker={ENABLE_LOOP_BREAKER} | "
-        f"loopguard={USE_LOOPGUARD_TEMPLATE} | think_budget={THINK_HARD_BUDGET} | "
+        f"Config v3.0-glm: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
+        f"queue_maxsize={SSE_QUEUE_MAXSIZE} | keepalive={SSE_KEEPALIVE_SEC:.1f}s | "
+        f"uvicorn_keepalive={UVICORN_KEEPALIVE_SEC}s | read_timeout={UPSTREAM_READ_TIMEOUT:.0f}s | "
+        f"mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | loop_breaker={ENABLE_LOOP_BREAKER} | "
         f"cloakbrowser={USE_CLOAKBROWSER}"
     )
     threading.Thread(target=bootstrap_worker, daemon=True).start()
@@ -1014,7 +975,7 @@ async def lifespan(_app: FastAPI):
     stop_llama_server()
 
 
-app = FastAPI(title="SaladCloud Qwen4-35B-A3B Uncensored + MCP Gateway", lifespan=lifespan)
+app = FastAPI(title="SaladCloud GLM-4.7-Flash Heretic + MCP Gateway", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1046,10 +1007,11 @@ def verify_mcp_auth(authorization: Optional[str]) -> None:
 async def root() -> JSONResponse:
     return JSONResponse(
         {
-            "service": "salad-qwen4-mcp",
-            "version": "2.2.0",
+            "service": "salad-glm47-mcp",
+            "version": "3.0.0",
             "ready": RUNTIME["ready"],
             "phase": RUNTIME["phase"],
+            "hf_repo": HF_REPO,
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
             "vram_total_mib": RUNTIME["vram_total_mib"],
@@ -1057,15 +1019,13 @@ async def root() -> JSONResponse:
             "disk_free_gb": RUNTIME["disk_free_gb"],
             "variant": RUNTIME["variant"],
             "gguf": os.path.basename(RUNTIME["gguf_path"]) if RUNTIME["gguf_path"] else None,
-            "repair_lora": os.path.basename(RUNTIME["lora_path"]) if RUNTIME["lora_path"] else None,
-            "mtp_active": RUNTIME["mtp_active"],
-            "lazy_mode_active": RUNTIME["lazy_mode_active"],
             "browser_ready": RUNTIME["browser_ready"],
             "model": RUNTIME["served_model"],
             "think_model": RUNTIME["think_model"],
             "ctx": RUNTIME["chosen_ctx"],
             "sse_queue_maxsize": SSE_QUEUE_MAXSIZE,
             "sse_keepalive_sec": SSE_KEEPALIVE_SEC,
+            "uvicorn_keepalive_sec": UVICORN_KEEPALIVE_SEC,
             "upstream_read_timeout": UPSTREAM_READ_TIMEOUT,
             "mcp_max_output_chars": MCP_MAX_OUTPUT_CHARS,
         }
@@ -1088,15 +1048,14 @@ async def health() -> JSONResponse:
         status_code=200,
         content={
             "status": "ok",
-            "version": "2.2.0",
+            "version": "3.0.0",
+            "hf_repo": HF_REPO,
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
             "variant": RUNTIME["variant"],
             "model": RUNTIME["served_model"],
             "think_model": RUNTIME["think_model"],
             "ctx": RUNTIME["chosen_ctx"],
-            "mtp_active": RUNTIME["mtp_active"],
-            "lazy_mode_active": RUNTIME["lazy_mode_active"],
             "sse_queue_maxsize": SSE_QUEUE_MAXSIZE,
             "sse_keepalive_sec": SSE_KEEPALIVE_SEC,
             "browser_ready": RUNTIME["browser_ready"],
@@ -1119,53 +1078,44 @@ async def list_models(authorization: Optional[str] = Header(default=None)) -> JS
         {
             "object": "list",
             "data": [
-                {"id": RUNTIME["served_model"], "object": "model", "created": now, "owned_by": "salad-qwen4"},
-                {"id": RUNTIME["think_model"], "object": "model", "created": now, "owned_by": "salad-qwen4"},
+                {"id": RUNTIME["served_model"], "object": "model", "created": now, "owned_by": "salad-glm47"},
+                {"id": RUNTIME["think_model"], "object": "model", "created": now, "owned_by": "salad-glm47"},
             ],
         }
     )
 
 
-def _prepare_qwen4_payload(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+def _prepare_glm_payload(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """Applies GLM-4.7-Flash template kwargs and Z.ai / Unsloth sampling defaults."""
     requested_model = str(body.get("model", ""))
     use_think = requested_model.endswith("-think")
+    has_tools = bool(body.get("tools"))
 
     body["model"] = RUNTIME["served_model"]
+
+    # GLM-4.7-Flash.jinja supports enable_thinking & clear_thinking (False = preserved thinking)
     ctk = dict(body.get("chat_template_kwargs") or {})
     ctk.setdefault("enable_thinking", use_think)
     if use_think:
-        ctk.setdefault("preserve_thinking", True)
+        ctk.setdefault("clear_thinking", False)
     body["chat_template_kwargs"] = ctk
 
-    body.setdefault("repeat_penalty", 1.0)
-    body.setdefault("top_k", 20)
-    if use_think:
+    # Z.ai / Unsloth: repeat_penalty must be 1.0 (disabled) and min_p=0.01 for GLM-4.7-Flash
+    if FORCE_REPEAT_PENALTY_ONE:
+        body["repeat_penalty"] = 1.0
+        body.pop("repetition_penalty", None)
+    else:
+        body.setdefault("repeat_penalty", 1.0)
+    body.setdefault("min_p", 0.01)
+
+    if has_tools:
+        # Recommended GLM-4.7 tool-calling settings: temp=0.7, top_p=1.0
+        body.setdefault("temperature", 0.7)
+        body.setdefault("top_p", 1.0)
+    else:
+        # Recommended GLM-4.7 general / reasoning settings: temp=1.0, top_p=0.95
         body.setdefault("temperature", 1.0)
         body.setdefault("top_p", 0.95)
-        body.setdefault("presence_penalty", 0.0)
-        if THINK_HARD_BUDGET > 0:
-            if THINK_HARD_BUDGET <= 1536:
-                body.setdefault("reasoning_effort", "low")
-            cur_max = body.get("max_tokens")
-            if isinstance(cur_max, int) and cur_max <= THINK_HARD_BUDGET:
-                body["max_tokens"] = THINK_HARD_BUDGET + 4096
-    else:
-        body.setdefault("temperature", 0.7)
-        body.setdefault("top_p", 0.80)
-        body.setdefault("presence_penalty", 0.5 if body.get("tools") else 1.5)
-
-    if USE_LOOPGUARD_TEMPLATE and isinstance(body.get("messages"), list) and body.get("tools"):
-        msgs = body["messages"]
-        guard = (
-            "Continue chaining tool calls until the task is completely finished. "
-            "Do not stop after a single tool result unless you need user input."
-        )
-        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
-            existing = str(msgs[0].get("content") or "")
-            if guard not in existing:
-                msgs[0] = {**msgs[0], "content": (existing + "\n\n" + guard).strip()}
-        else:
-            body["messages"] = [{"role": "system", "content": guard}] + msgs
 
     return body, use_think
 
@@ -1177,7 +1127,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         raise HTTPException(status_code=503, detail=f"Model still loading: {RUNTIME['phase']}")
 
     raw_body = await request.json()
-    body, use_think = _prepare_qwen4_payload(raw_body)
+    body, use_think = _prepare_glm_payload(raw_body)
     has_tools = bool(body.get("tools"))
     n_msgs = len(body.get("messages") or [])
     last_role = body["messages"][-1].get("role") if n_msgs else "none"
@@ -1409,7 +1359,7 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
                 "result": {
                     "protocolVersion": client_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.2.0"},
+                    "serverInfo": {"name": "salad-glm47-mcp", "version": "3.0.0"},
                 },
             },
             str(uuid.uuid4()),
@@ -1505,4 +1455,10 @@ async def mcp_post(
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host=HOST, port=PORT, log_level="info", timeout_keep_alive=120)
+    uvicorn.run(
+        app,
+        host=HOST,
+        port=PORT,
+        log_level="info",
+        timeout_keep_alive=UVICORN_KEEPALIVE_SEC,
+    )
