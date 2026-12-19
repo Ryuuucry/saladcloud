@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + CloakBrowser (v2.3).
+"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Ricks Clip Skill + /files (v2.4).
 
 Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), and 48 GB+ GPUs:
 - Targets AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF (v6 + shared rank-8 Repair LoRA)
@@ -10,11 +10,16 @@ Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), a
 - 120s upstream read timeout + Turn start / TTFT / Turn done + MCP start/done latency logging
 - Safe bash -c execution with start_new_session/killpg + 12,000-char head+tail output capping
 - Non-crashing IMDS reallocate (never os._exit(1) on HTTP 500)
+- Background auto-installer for JosuaZxz/ricks-clip-skill + Blender 5.2 LTS + Node.js 22 + FFmpeg + Whisper deps
+- Async background job MCP tools (`start_job`, `check_job`, `stop_job`, `list_jobs`) to bypass 100s Gateway timeout
+- Token-protected `/files` & `/files/{path}` MP4/PNG download & Safari Range-streaming routes + `get_download_url` & `list_skills`
 """
 
 import asyncio
 import hmac
+import html as html_lib
 import json
+import mimetypes
 import os
 import shutil
 import signal
@@ -23,6 +28,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager
@@ -32,9 +38,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 
 # ==============================================================================
@@ -61,6 +67,7 @@ INTERNAL_LLAMA_PORT = int(os.getenv("INTERNAL_LLAMA_PORT", "8081"))
 
 API_KEY = os.getenv("API_KEY", "").strip()
 MCP_TOKEN = os.getenv("MCP_TOKEN", "").strip()
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
 
 HF_REPO = os.getenv("HF_REPO", "AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF").strip()
 RAW_VARIANT = os.getenv("VARIANT", "auto").strip()
@@ -85,6 +92,14 @@ CLOAKBROWSER_HUMANIZE = env_bool("CLOAKBROWSER_HUMANIZE", True)
 CLOAKBROWSER_GEOIP = env_bool("CLOAKBROWSER_GEOIP", False)
 INSTALL_BROWSER = env_bool("INSTALL_BROWSER", True)
 
+INSTALL_RICKS_SKILL = env_bool("INSTALL_RICKS_SKILL", True)
+RICKS_REPO_URL = os.getenv(
+    "RICKS_REPO_URL", "https://github.com/JosuaZxz/ricks-clip-skill.git"
+).strip()
+RICKS_DIR = Path(os.getenv("RICKS_DIR", "/workspace/ricks-clip-skill"))
+BLENDER_VERSION = os.getenv("BLENDER_VERSION", "5.2.6").strip()
+BLENDER_URL = os.getenv("BLENDER_URL", "").strip()
+
 THINK_HARD_BUDGET = max(0, int(os.getenv("THINK_HARD_BUDGET", "1024")))
 SSE_KEEPALIVE_SEC = env_float(("KEEPALIVE_INTERVAL", "SSE_KEEPALIVE_SEC"), 10.0)
 SSE_QUEUE_MAXSIZE = max(64, int(os.getenv("SSE_QUEUE_MAXSIZE", "512")))
@@ -96,6 +111,8 @@ AUTO_REALLOCATE = env_bool("AUTO_REALLOCATE", True)
 MIN_DOWNLOAD_MBPS = float(os.getenv("MIN_DOWNLOAD_MBPS", "15.0"))
 MCP_MAX_OUTPUT_CHARS = max(512, int(os.getenv("MCP_MAX_OUTPUT_CHARS", "12000")))
 MCP_MAX_LIST_ENTRIES = max(10, int(os.getenv("MCP_MAX_LIST_ENTRIES", "200")))
+MAX_JOB_TIMEOUT_SEC = max(60, int(os.getenv("MAX_JOB_TIMEOUT_SEC", "3600")))
+DEFAULT_JOB_TIMEOUT_SEC = min(MAX_JOB_TIMEOUT_SEC, max(60, int(os.getenv("DEFAULT_JOB_TIMEOUT_SEC", "1800"))))
 
 _RAW_CTX = os.getenv("CTX_CANDIDATES", "").strip()
 CTX_OVERRIDE: Optional[List[int]] = (
@@ -106,7 +123,12 @@ CTX_OVERRIDE: Optional[List[int]] = (
 
 MODEL_CACHE_DIR = Path(os.getenv("MODEL_CACHE_DIR", "/tmp/models"))
 WORKSPACE_DIR = Path(os.getenv("WORKSPACE_DIR", "/workspace"))
+JOBS_DIR = Path(os.getenv("JOBS_DIR", "/tmp/jobs"))
 LLAMA_LOG_PATH = Path("/tmp/llama_server.log")
+
+SYS_INSTALL_LOCK = threading.Lock()
+JOBS_LOCK = threading.Lock()
+JOBS: Dict[str, Dict[str, Any]] = {}
 
 RUNTIME: Dict[str, Any] = {
     "ready": False,
@@ -125,6 +147,14 @@ RUNTIME: Dict[str, Any] = {
     "lazy_mode_active": False,
     "browser_ready": False,
     "browser_error": None,
+    "ricks_ready": False,
+    "ricks_phase": "disabled" if not INSTALL_RICKS_SKILL else "pending",
+    "ricks_error": None,
+    "blender_version": None,
+    "node_version": None,
+    "ffmpeg_ready": False,
+    "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
+    "detected_base_url": PUBLIC_BASE_URL,
     "served_model": MODEL_ALIAS,
     "think_model": THINK_ALIAS,
     "llama_proc": None,
@@ -133,6 +163,15 @@ RUNTIME: Dict[str, Any] = {
 
 WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+JOBS_DIR.mkdir(parents=True, exist_ok=True)
+
+mimetypes.add_type("video/mp4", ".mp4")
+mimetypes.add_type("video/webm", ".webm")
+mimetypes.add_type("image/png", ".png")
+mimetypes.add_type("image/jpeg", ".jpg")
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("audio/mpeg", ".mp3")
+mimetypes.add_type("audio/wav", ".wav")
 
 
 def log(msg: str) -> None:
@@ -152,6 +191,24 @@ def tail_file(path: Path, lines: int = 35) -> str:
         return "\n".join(content[-lines:])
     except Exception as e:
         return f"(failed to read log: {e})"
+
+
+def _read_tail_chars(path: Path, max_chars: int) -> str:
+    if not path.exists():
+        return "(no log output yet)"
+    try:
+        size = path.stat().st_size
+        read_bytes = min(size, max(max_chars * 4, 4096))
+        with open(path, "rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            raw = fh.read().decode("utf-8", errors="replace")
+        if len(raw) > max_chars:
+            omitted = size - len(raw[-max_chars:].encode("utf-8", errors="ignore"))
+            return f"...[showing tail of log (~{max(0, omitted):,} earlier bytes omitted)]...\n" + raw[-max_chars:]
+        return raw
+    except Exception as e:
+        return f"(failed to read job log: {e})"
 
 
 # ==============================================================================
@@ -262,7 +319,7 @@ def trigger_salad_reallocate(reason: str) -> bool:
 # ==============================================================================
 def fetch_hf_repo_files(repo_id: str) -> List[str]:
     api_url = f"https://huggingface.co/api/models/{repo_id}"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.3"})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.4"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         meta = json.loads(resp.read().decode("utf-8"))
     return [s["rfilename"] for s in meta.get("siblings", []) if s.get("rfilename")]
@@ -347,7 +404,7 @@ def download_hf_file(
     total_bytes = 0
     try:
         head_req = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.3"}
+            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.4"}
         )
         with urllib.request.urlopen(head_req, timeout=20) as hresp:
             total_bytes = int(hresp.headers.get("Content-Length", "0"))
@@ -359,7 +416,7 @@ def download_hf_file(
         return dest
 
     set_phase(f"Downloading {dest.name} ({total_bytes / 1e9:.2f} GB)...")
-    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.3"})
+    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.4"})
     start_ts = time.time()
     last_log_ts = start_ts
     downloaded = 0
@@ -410,8 +467,109 @@ def download_hf_file(
 
 
 # ==============================================================================
-# CloakBrowser Optional Installer & Runner
+# Shared Background Installers: CloakBrowser + ricks-clip-skill (Blender 5.2)
 # ==============================================================================
+def _pip_install(packages: List[str], timeout: int = 360) -> None:
+    cmd = [sys.executable, "-m", "pip", "install", "--break-system-packages", "-q"] + packages
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0:
+        cmd = [sys.executable, "-m", "pip", "install", "-q"] + packages
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip()[:500] or f"pip exit {res.returncode}")
+
+
+def _cmd_first_line(cmd: List[str], timeout: int = 10) -> Optional[str]:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if res.returncode == 0:
+            out = (res.stdout or res.stderr or "").strip().splitlines()
+            return out[0].strip() if out else ""
+    except Exception:
+        pass
+    return None
+
+
+def _build_blender_candidate_urls(version: str, custom_url: str = "") -> List[Tuple[str, str]]:
+    """Returns ordered list of (version_label, url) candidates for Blender 5.2 LTS Linux x64."""
+    if custom_url:
+        return [(version or "custom", custom_url)]
+
+    versions: List[str] = []
+    for v in (version, "5.2.6", "5.2.5", "5.2.3"):
+        v = (v or "").strip()
+        if v and v not in versions:
+            versions.append(v)
+
+    urls: List[Tuple[str, str]] = []
+    for v in versions:
+        parts = v.split(".")
+        mm = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else "5.2"
+        tar_name = f"blender-{v}-linux-x64.tar.xz"
+        urls.append((v, f"https://mirror.blender.org/release/Blender{mm}/{tar_name}"))
+        urls.append((v, f"https://download.blender.org/release/Blender{mm}/{tar_name}"))
+    return urls
+
+
+def _install_blender_52() -> str:
+    existing = _cmd_first_line(["blender", "--version"])
+    if existing and "5.2" in existing:
+        log(f"Blender already installed: {existing}")
+        return existing
+
+    candidates = _build_blender_candidate_urls(BLENDER_VERSION, BLENDER_URL)
+    tar_path = Path("/tmp/blender-5.2-linux-x64.tar.xz")
+    last_err: Optional[str] = None
+
+    for ver_label, url in candidates:
+        log(f"Downloading Blender {ver_label} from {url} ...")
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.4"},
+            )
+            with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out:
+                if getattr(resp, "status", 200) != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+                shutil.copyfileobj(resp, out, length=4 * 1024 * 1024)
+
+            if tar_path.stat().st_size < 50_000_000:
+                raise RuntimeError(f"Archive too small ({tar_path.stat().st_size} bytes)")
+
+            subprocess.run(["tar", "-xf", str(tar_path), "-C", "/opt"], check=True, timeout=180)
+            tar_path.unlink(missing_ok=True)
+
+            extracted_dirs = sorted(
+                Path("/opt").glob("blender-5.2*-linux-x64"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if not extracted_dirs:
+                extracted_dirs = sorted(
+                    Path("/opt").glob("blender-*"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+            if not extracted_dirs:
+                raise RuntimeError("Extracted Blender directory not found under /opt")
+
+            blender_bin = extracted_dirs[0] / "blender"
+            link_path = Path("/usr/local/bin/blender")
+            if link_path.exists() or link_path.is_symlink():
+                link_path.unlink()
+            link_path.symlink_to(blender_bin)
+
+            ver_line = _cmd_first_line([str(link_path), "--version"]) or f"Blender {ver_label}"
+            log(f"Blender installed: {ver_line} ({blender_bin})")
+            return ver_line
+        except Exception as e:
+            last_err = f"{url}: {e}"
+            log(f"Blender attempt failed ({ver_label}): {e}")
+            tar_path.unlink(missing_ok=True)
+
+    raise RuntimeError(f"Failed to install Blender 5.2 LTS. Last error: {last_err}")
+
+
 def ensure_cloakbrowser_ready() -> None:
     if not USE_CLOAKBROWSER:
         return
@@ -435,33 +593,126 @@ def ensure_cloakbrowser_ready() -> None:
     pkg = "cloakbrowser[geoip]" if CLOAKBROWSER_GEOIP else "cloakbrowser"
     log(f"Installing {pkg} in background...")
     try:
-        cmd = [sys.executable, "-m", "pip", "install", "--break-system-packages", "-q", pkg]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if res.returncode != 0:
-            cmd = [sys.executable, "-m", "pip", "install", "-q", pkg]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if res.returncode != 0:
-            raise RuntimeError(res.stderr.strip()[:500] or f"pip exit {res.returncode}")
-
-        subprocess.run(
-            [
-                "bash",
-                "-c",
-                "apt-get update -qq && apt-get install -y -qq "
-                "libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 "
-                "libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 "
-                ">/dev/null 2>&1 || true; "
-                "(apt-get install -y -qq libasound2t64 || apt-get install -y -qq libasound2) "
-                ">/dev/null 2>&1 || true",
-            ],
-            timeout=180,
-        )
+        with SYS_INSTALL_LOCK:
+            _pip_install([pkg], timeout=300)
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    "apt-get update -qq && apt-get install -y -qq "
+                    "libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 "
+                    "libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 "
+                    ">/dev/null 2>&1 || true; "
+                    "(apt-get install -y -qq libasound2t64 || apt-get install -y -qq libasound2) "
+                    ">/dev/null 2>&1 || true",
+                ],
+                timeout=180,
+            )
         RUNTIME["browser_ready"] = True
         log("CloakBrowser installed and ready.")
     except Exception as e:
         RUNTIME["browser_ready"] = False
         RUNTIME["browser_error"] = str(e)
         log(f"CloakBrowser install failed (LLM + workspace MCP still active): {e}")
+
+
+def ensure_ricks_skill_ready() -> None:
+    """Installs Blender 5.2 LTS, Node.js 22, FFmpeg, GL/EGL libs, Python DSP/Whisper deps, and ricks-clip-skill."""
+    if not INSTALL_RICKS_SKILL:
+        RUNTIME["ricks_phase"] = "disabled"
+        return
+
+    try:
+        RUNTIME["ricks_error"] = None
+        RUNTIME["ricks_phase"] = "installing_system_deps"
+        log("ricks-clip-skill: installing system packages (git, ffmpeg, GL/EGL, libass, Chromium libs)...")
+
+        with SYS_INSTALL_LOCK:
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    "set -e; apt-get update -qq; "
+                    "apt-get install -y -qq "
+                    "git ffmpeg xz-utils gnupg xvfb "
+                    "libegl1 libgl1 libx11-6 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libxrender1 "
+                    "libass9 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 "
+                    "libxcomposite1 libxdamage1 libxrandr2 libgbm1 >/dev/null; "
+                    "(apt-get install -y -qq libasound2t64 || apt-get install -y -qq libasound2) >/dev/null 2>&1 || true",
+                ],
+                check=True,
+                timeout=300,
+            )
+
+            RUNTIME["ffmpeg_ready"] = shutil.which("ffmpeg") is not None
+
+            # Ensure Node.js 18+ (install Node.js 22 LTS if missing or older than 18)
+            RUNTIME["ricks_phase"] = "installing_node"
+            node_ver = _cmd_first_line(["node", "-v"])
+            need_node = True
+            if node_ver and node_ver.startswith("v"):
+                try:
+                    major = int(node_ver[1:].split(".", 1)[0])
+                    if major >= 18:
+                        need_node = False
+                except ValueError:
+                    pass
+
+            if need_node:
+                log("ricks-clip-skill: installing Node.js 22 LTS...")
+                subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        "set -e; /usr/bin/curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/ns22.sh "
+                        "&& bash /tmp/ns22.sh >/dev/null && apt-get install -y -qq nodejs >/dev/null "
+                        "&& rm -f /tmp/ns22.sh",
+                    ],
+                    check=True,
+                    timeout=240,
+                )
+                node_ver = _cmd_first_line(["node", "-v"])
+            RUNTIME["node_version"] = node_ver
+            log(f"ricks-clip-skill: Node.js ready ({node_ver})")
+
+        # Download & extract Blender 5.2 LTS outside apt lock so CloakBrowser isn't blocked
+        RUNTIME["ricks_phase"] = "installing_blender"
+        RUNTIME["blender_version"] = _install_blender_52()
+
+        # Python audio/alignment deps (numpy, scipy, faster-whisper, requests, pillow)
+        RUNTIME["ricks_phase"] = "installing_python_deps"
+        log("ricks-clip-skill: installing Python deps (numpy, scipy, faster-whisper, requests, pillow)...")
+        with SYS_INSTALL_LOCK:
+            _pip_install(["numpy", "scipy", "faster-whisper", "requests", "pillow"], timeout=420)
+
+        # Clone JosuaZxz/ricks-clip-skill into /workspace/ricks-clip-skill
+        RUNTIME["ricks_phase"] = "cloning_repo"
+        if not (RICKS_DIR / "skills").is_dir():
+            if RICKS_DIR.exists():
+                shutil.rmtree(RICKS_DIR, ignore_errors=True)
+            RICKS_DIR.parent.mkdir(parents=True, exist_ok=True)
+            log(f"ricks-clip-skill: cloning {RICKS_REPO_URL} -> {RICKS_DIR}")
+            subprocess.run(
+                ["git", "clone", "--depth", "1", RICKS_REPO_URL, str(RICKS_DIR)],
+                check=True,
+                timeout=120,
+            )
+        else:
+            log(f"ricks-clip-skill: repo already present at {RICKS_DIR}")
+
+        RUNTIME["fish_api_key_set"] = bool(os.getenv("FISH_API_KEY", "").strip())
+        RUNTIME["ricks_ready"] = True
+        RUNTIME["ricks_phase"] = "ready"
+        log(
+            f"ricks-clip-skill READY | blender={RUNTIME['blender_version']} | "
+            f"node={RUNTIME['node_version']} | ffmpeg={RUNTIME['ffmpeg_ready']} | "
+            f"fish_api_key_set={RUNTIME['fish_api_key_set']} | dir={RICKS_DIR}"
+        )
+    except Exception as e:
+        RUNTIME["ricks_ready"] = False
+        RUNTIME["ricks_phase"] = "failed"
+        RUNTIME["ricks_error"] = str(e)
+        log(f"ricks-clip-skill install failed (LLM + workspace MCP still active): {e}")
 
 
 def run_cloakbrowser_fetch(url: str, wait_ms: int = 1500) -> Tuple[str, bool]:
@@ -505,6 +756,193 @@ def run_cloakbrowser_fetch(url: str, wait_ms: int = 1500) -> Tuple[str, bool]:
             browser.close()
     except Exception as e:
         return f"[error] CloakBrowser failed: {e}", True
+
+
+# ==============================================================================
+# Async Background Jobs Engine (Bypasses SaladCloud's 100s Gateway Timeout)
+# ==============================================================================
+def _kill_proc_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def _watch_job(job_id: str, proc: subprocess.Popen, log_fh: Any, timeout: int) -> None:
+    try:
+        try:
+            rc = proc.wait(timeout=timeout)
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+                if job and job["status"] == "running":
+                    job["exit_code"] = rc
+                    job["status"] = "completed" if rc == 0 else "failed"
+                    job["finished_at"] = time.time()
+        except subprocess.TimeoutExpired:
+            _kill_proc_group(proc)
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+                if job and job["status"] == "running":
+                    job["exit_code"] = -9
+                    job["status"] = "timed_out"
+                    job["finished_at"] = time.time()
+            try:
+                log_fh.write(f"\n[job timed out after {timeout}s and was terminated]\n")
+                log_fh.flush()
+            except Exception:
+                pass
+    finally:
+        try:
+            log_fh.close()
+        except Exception:
+            pass
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if job:
+                log(
+                    f"JOB done id={job_id} status={job['status']} exit={job['exit_code']} "
+                    f"elapsed={((job['finished_at'] or time.time()) - job['started_at']):.1f}s"
+                )
+
+
+def start_async_job(command: str, cwd: Optional[str], timeout: Optional[int]) -> Tuple[str, bool]:
+    if not command.strip():
+        return "[error] command is required", True
+    work_dir = str(cwd or WORKSPACE_DIR)
+    if not os.path.isdir(work_dir):
+        return f"[error] Working directory does not exist: {work_dir}", True
+
+    eff_timeout = DEFAULT_JOB_TIMEOUT_SEC if timeout is None else max(10, min(int(timeout), MAX_JOB_TIMEOUT_SEC))
+    job_id = uuid.uuid4().hex[:8]
+    log_path = JOBS_DIR / f"{job_id}.log"
+
+    try:
+        log_fh = open(log_path, "w", encoding="utf-8", buffering=1)
+        proc = subprocess.Popen(
+            ["bash", "-c", command],
+            cwd=work_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+    except Exception as e:
+        return f"[error] Failed to start job: {e}", True
+
+    now = time.time()
+    with JOBS_LOCK:
+        JOBS[job_id] = {
+            "job_id": job_id,
+            "command": command,
+            "cwd": work_dir,
+            "pid": proc.pid,
+            "proc": proc,
+            "log_path": str(log_path),
+            "timeout": eff_timeout,
+            "status": "running",
+            "exit_code": None,
+            "started_at": now,
+            "finished_at": None,
+        }
+
+    threading.Thread(target=_watch_job, args=(job_id, proc, log_fh, eff_timeout), daemon=True).start()
+    log(f"JOB start id={job_id} pid={proc.pid} timeout={eff_timeout}s cmd={command[:80]!r}")
+    return (
+        json.dumps(
+            {
+                "job_id": job_id,
+                "pid": proc.pid,
+                "status": "running",
+                "cwd": work_dir,
+                "timeout_sec": eff_timeout,
+                "log_path": str(log_path),
+                "next_step": f"Poll with check_job(job_id='{job_id}') every 10-20s until status != 'running'.",
+            },
+            indent=2,
+        ),
+        False,
+    )
+
+
+def check_async_job(job_id: str, tail_chars: Optional[int] = None) -> Tuple[str, bool]:
+    jid = str(job_id or "").strip()
+    with JOBS_LOCK:
+        job = JOBS.get(jid)
+        if not job:
+            return f"[error] Unknown job_id: {jid}", True
+        snap = {k: v for k, v in job.items() if k != "proc"}
+
+    elapsed = round((snap["finished_at"] or time.time()) - snap["started_at"], 1)
+    log_path = Path(snap["log_path"])
+    log_bytes = log_path.stat().st_size if log_path.exists() else 0
+    requested_tail = 6000 if tail_chars is None else max(256, min(int(tail_chars), MCP_MAX_OUTPUT_CHARS - 600))
+    tail = _read_tail_chars(log_path, requested_tail)
+
+    header = (
+        f"[job_id={snap['job_id']} status={snap['status']} exit_code={snap['exit_code']} "
+        f"elapsed={elapsed}s log_bytes={log_bytes:,}]\n"
+    )
+    body = _truncate_head_tail(
+        tail.strip() or "(no output yet)",
+        max(300, MCP_MAX_OUTPUT_CHARS - len(header)),
+        "pass a smaller tail_chars or inspect log_path",
+    )
+    return header + body, (snap["status"] in ("failed", "timed_out"))
+
+
+def stop_async_job(job_id: str) -> Tuple[str, bool]:
+    jid = str(job_id or "").strip()
+    with JOBS_LOCK:
+        job = JOBS.get(jid)
+        if not job:
+            return f"[error] Unknown job_id: {jid}", True
+        if job["status"] != "running":
+            return f"Job {jid} is already '{job['status']}' (exit_code={job['exit_code']}).", False
+        proc = job["proc"]
+        job["status"] = "stopped"
+        job["exit_code"] = -15
+        job["finished_at"] = time.time()
+
+    _kill_proc_group(proc)
+    log(f"JOB stopped id={jid}")
+    return f"Stopped job {jid}.", False
+
+
+def list_async_jobs() -> Tuple[str, bool]:
+    with JOBS_LOCK:
+        if not JOBS:
+            return "(no background jobs started yet)", False
+        rows = []
+        now = time.time()
+        for j in sorted(JOBS.values(), key=lambda x: x["started_at"], reverse=True)[:50]:
+            elapsed = round((j["finished_at"] or now) - j["started_at"], 1)
+            cmd_preview = j["command"].replace("\n", " ")[:90]
+            rows.append(
+                f"{j['job_id']}  {j['status']:<10}  exit={str(j['exit_code']):<4}  "
+                f"{elapsed:6.1f}s  {cmd_preview}"
+            )
+    return "\n".join(rows), False
+
+
+def stop_all_jobs() -> None:
+    with JOBS_LOCK:
+        procs = [j["proc"] for j in JOBS.values() if j["status"] == "running" and j.get("proc")]
+    for proc in procs:
+        _kill_proc_group(proc)
 
 
 # ==============================================================================
@@ -666,6 +1104,8 @@ def bootstrap_worker() -> None:
 
         if USE_CLOAKBROWSER:
             threading.Thread(target=ensure_cloakbrowser_ready, daemon=True).start()
+        if INSTALL_RICKS_SKILL:
+            threading.Thread(target=ensure_ricks_skill_ready, daemon=True).start()
 
         model_rfile, lora_rfile = resolve_hf_model_and_lora(HF_REPO, effective_variant)
         cleanup_old_models(MODEL_CACHE_DIR, [model_rfile, lora_rfile or ""])
@@ -721,7 +1161,106 @@ def bootstrap_worker() -> None:
 
 
 # ==============================================================================
-# MCP Tools (/mcp): Workspace Bash/Files + Optional CloakBrowser
+# Workspace File Helpers & Skill Discovery
+# ==============================================================================
+def _resolve_path(raw_path: str) -> Path:
+    p = Path(raw_path)
+    return p if p.is_absolute() else (WORKSPACE_DIR / p)
+
+
+def _resolve_workspace_safe(raw_path: str) -> Tuple[Path, str]:
+    """Resolves a path strictly inside WORKSPACE_DIR; raises HTTPException(403) on escape."""
+    ws_root = WORKSPACE_DIR.resolve()
+    cleaned = str(raw_path or "").strip()
+    if cleaned.startswith("/workspace/"):
+        candidate = (ws_root / cleaned[len("/workspace/"):]).resolve()
+    elif cleaned == "/workspace" or cleaned == "":
+        candidate = ws_root
+    else:
+        p = Path(cleaned)
+        candidate = p.resolve() if p.is_absolute() else (ws_root / p).resolve()
+
+    try:
+        rel = candidate.relative_to(ws_root).as_posix()
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Path must stay inside /workspace")
+    return candidate, rel
+
+
+def _build_file_download_url(rel_posix: str, download: bool = False) -> str:
+    quoted = urllib.parse.quote(rel_posix.lstrip("/"), safe="/")
+    params: List[str] = []
+    if download:
+        params.append("download=1")
+    file_tok = MCP_TOKEN or API_KEY
+    if file_tok:
+        params.append("token=" + urllib.parse.quote(file_tok, safe=""))
+    qs = ("?" + "&".join(params)) if params else ""
+    base = (PUBLIC_BASE_URL or RUNTIME.get("detected_base_url") or "").rstrip("/")
+    return f"{base}/files/{quoted}{qs}"
+
+
+def discover_installed_skills() -> Dict[str, Any]:
+    skills: List[Dict[str, str]] = []
+    search_roots = [RICKS_DIR / "skills"]
+    if WORKSPACE_DIR.exists():
+        for child in sorted(WORKSPACE_DIR.iterdir()):
+            cand = child / "skills"
+            if cand.is_dir() and cand not in search_roots:
+                search_roots.append(cand)
+
+    seen: set = set()
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for skill_md in sorted(root.rglob("SKILL.md")):
+            resolved = str(skill_md.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            skill_dir = skill_md.parent
+            skills.append(
+                {
+                    "name": skill_dir.name,
+                    "repo": root.parent.name,
+                    "skill_dir": str(skill_dir),
+                    "skill_md": str(skill_md),
+                }
+            )
+
+    return {
+        "ricks_ready": RUNTIME["ricks_ready"],
+        "ricks_phase": RUNTIME["ricks_phase"],
+        "ricks_error": RUNTIME["ricks_error"],
+        "blender_version": RUNTIME["blender_version"],
+        "node_version": RUNTIME["node_version"],
+        "ffmpeg_ready": RUNTIME["ffmpeg_ready"],
+        "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
+        "skills": skills,
+    }
+
+
+def _truncate_head_tail(text: str, limit: int, hint: str) -> str:
+    if len(text) <= limit:
+        return text
+    total = len(text)
+    if limit < 300:
+        return text[: max(0, limit)]
+    marker_tpl = "\n\n...[truncated {omitted:,} of {total:,} chars — {hint}]...\n\n"
+    reserve = len(marker_tpl.format(omitted=total, total=total, hint=hint))
+    if reserve >= limit - 64:
+        short_marker = f"\n...[truncated {total:,} chars]..."
+        return text[: max(0, limit - len(short_marker))] + short_marker
+    budget = limit - reserve
+    head_len = int(budget * 0.35)
+    tail_len = budget - head_len
+    omitted = total - head_len - tail_len
+    marker = marker_tpl.format(omitted=omitted, total=total, hint=hint)
+    return text[:head_len] + marker + text[total - tail_len :]
+
+
+# ==============================================================================
+# MCP Tools (/mcp): Workspace Bash/Files, Async Jobs, File Links, Skills, Browser
 # ==============================================================================
 def build_mcp_tools() -> List[Dict[str, Any]]:
     tools: List[Dict[str, Any]] = []
@@ -731,9 +1270,9 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                 {
                     "name": "run_command",
                     "description": (
-                        "Execute a bash shell command inside the SaladCloud Linux container. "
-                        f"Output is capped at {MCP_MAX_OUTPUT_CHARS:,} chars (head+tail kept); "
-                        "pipe verbose output through head, tail, or grep."
+                        "Execute a short (<60s) bash shell command inside the SaladCloud Linux container. "
+                        f"Output is capped at {MCP_MAX_OUTPUT_CHARS:,} chars (head+tail kept). "
+                        "For long tasks (Blender renders, npm install, Remotion builds >60s), use start_job + check_job instead."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -745,11 +1284,97 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                             },
                             "timeout": {
                                 "type": "integer",
-                                "description": "Timeout in seconds (default 60, max 300)",
+                                "description": "Timeout in seconds (default 60, max 90 for gateway safety)",
                             },
                         },
                         "required": ["command"],
                     },
+                },
+                {
+                    "name": "start_job",
+                    "description": (
+                        "Start a long-running background shell command (Blender 5.2 renders, npm install, "
+                        "Remotion video renders, Whisper alignment) without hitting SaladCloud's 100s gateway timeout. "
+                        "Returns a job_id; poll with check_job every 10-20 seconds."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string", "description": "Bash command to run in background"},
+                            "cwd": {
+                                "type": "string",
+                                "description": "Working directory (default /workspace)",
+                            },
+                            "timeout": {
+                                "type": "integer",
+                                "description": f"Max runtime in seconds (default {DEFAULT_JOB_TIMEOUT_SEC}, max {MAX_JOB_TIMEOUT_SEC})",
+                            },
+                        },
+                        "required": ["command"],
+                    },
+                },
+                {
+                    "name": "check_job",
+                    "description": (
+                        "Check status (running/completed/failed/timed_out/stopped), exit code, and recent log tail "
+                        "of a background job started with start_job."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "job_id": {"type": "string", "description": "Job ID returned by start_job"},
+                            "tail_chars": {
+                                "type": "integer",
+                                "description": "Characters of log tail to return (default 6000)",
+                            },
+                        },
+                        "required": ["job_id"],
+                    },
+                },
+                {
+                    "name": "stop_job",
+                    "description": "Terminate a running background job and its child processes.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "job_id": {"type": "string", "description": "Job ID to terminate"},
+                        },
+                        "required": ["job_id"],
+                    },
+                },
+                {
+                    "name": "list_jobs",
+                    "description": "List active and recently finished background jobs.",
+                    "inputSchema": {"type": "object", "properties": {}},
+                },
+                {
+                    "name": "get_download_url",
+                    "description": (
+                        "Generate a private, clickable /files download/preview URL for a rendered .mp4, .png, "
+                        "or any file inside /workspace so the user can open and save it on iPhone Safari."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Path inside /workspace (e.g. 'my-short/out/final.mp4' or '/workspace/out.mp4')",
+                            },
+                            "download": {
+                                "type": "boolean",
+                                "description": "If true, forces attachment download instead of inline Safari video preview (default false)",
+                            },
+                        },
+                        "required": ["path"],
+                    },
+                },
+                {
+                    "name": "list_skills",
+                    "description": (
+                        "List installed agent skills (such as ricks-clips-animation and brain-snack-animation), "
+                        "their SKILL.md paths, and Blender 5.2 / Node / FFmpeg / FISH_API_KEY readiness."
+                    ),
+                    "inputSchema": {"type": "object", "properties": {}},
                 },
                 {
                     "name": "read_file",
@@ -830,30 +1455,6 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
 MCP_TOOLS = build_mcp_tools()
 
 
-def _resolve_path(raw_path: str) -> Path:
-    p = Path(raw_path)
-    return p if p.is_absolute() else (WORKSPACE_DIR / p)
-
-
-def _truncate_head_tail(text: str, limit: int, hint: str) -> str:
-    if len(text) <= limit:
-        return text
-    total = len(text)
-    if limit < 300:
-        return text[: max(0, limit)]
-    marker_tpl = "\n\n...[truncated {omitted:,} of {total:,} chars — {hint}]...\n\n"
-    reserve = len(marker_tpl.format(omitted=total, total=total, hint=hint))
-    if reserve >= limit - 64:
-        short_marker = f"\n...[truncated {total:,} chars]..."
-        return text[: max(0, limit - len(short_marker))] + short_marker
-    budget = limit - reserve
-    head_len = int(budget * 0.35)
-    tail_len = budget - head_len
-    omitted = total - head_len - tail_len
-    marker = marker_tpl.format(omitted=omitted, total=total, hint=hint)
-    return text[:head_len] + marker + text[total - tail_len :]
-
-
 def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
     if name == "browse_url":
         url = str(args.get("url", "")).strip()
@@ -866,11 +1467,64 @@ def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
     if not ENABLE_WORKSPACE_MCP:
         return f"[error] Workspace MCP is disabled (tool '{name}' unavailable).", True
 
+    if name == "start_job":
+        return start_async_job(
+            str(args.get("command", "")),
+            args.get("cwd"),
+            args.get("timeout"),
+        )
+
+    if name == "check_job":
+        return check_async_job(str(args.get("job_id", "")), args.get("tail_chars"))
+
+    if name == "stop_job":
+        return stop_async_job(str(args.get("job_id", "")))
+
+    if name == "list_jobs":
+        return list_async_jobs()
+
+    if name == "list_skills":
+        return json.dumps(discover_installed_skills(), indent=2), False
+
+    if name == "get_download_url":
+        try:
+            raw_p = str(args.get("path", "")).strip()
+            if not raw_p:
+                return "[error] path is required", True
+            target, rel = _resolve_workspace_safe(raw_p)
+            if not target.exists():
+                return f"[error] File not found inside /workspace: {target}", True
+            if target.is_dir():
+                return f"[error] Path is a directory, not a file: {target}", True
+            size_bytes = target.stat().st_size
+            force_dl = bool(args.get("download", False))
+            preview_url = _build_file_download_url(rel, download=False)
+            download_url = _build_file_download_url(rel, download=True)
+            return (
+                json.dumps(
+                    {
+                        "path": str(target),
+                        "relative_path": rel,
+                        "size_bytes": size_bytes,
+                        "size_mb": round(size_bytes / (1024 * 1024), 2),
+                        "url": download_url if force_dl else preview_url,
+                        "preview_url": preview_url,
+                        "download_url": download_url,
+                    },
+                    indent=2,
+                ),
+                False,
+            )
+        except HTTPException as e:
+            return f"[error] {e.detail}", True
+        except Exception as e:
+            return f"[error] {e}", True
+
     if name == "run_command":
         cmd = str(args.get("command", ""))
         cwd = str(args.get("cwd") or WORKSPACE_DIR)
         raw_timeout = args.get("timeout")
-        timeout = max(1, min(60 if raw_timeout is None else int(raw_timeout), 300))
+        timeout = max(1, min(60 if raw_timeout is None else int(raw_timeout), 90))
         if not os.path.isdir(cwd):
             return f"[error] Working directory does not exist: {cwd}", True
         try:
@@ -886,15 +1540,15 @@ def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
             try:
                 out_txt, err_txt = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    proc.kill()
+                _kill_proc_group(proc)
                 try:
                     proc.communicate(timeout=3)
                 except Exception:
                     pass
-                return f"[error] Command timed out after {timeout}s", True
+                return (
+                    f"[error] Command timed out after {timeout}s — use start_job + check_job for long commands",
+                    True,
+                )
 
             res = SimpleNamespace(returncode=proc.returncode, stdout=out_txt, stderr=err_txt)
             header = f"[exit_code={res.returncode}]\n"
@@ -1005,24 +1659,29 @@ def detect_degenerate_loop(buffer: str) -> bool:
 
 
 # ==============================================================================
-# FastAPI App (/health, /v1/* proxy with fast & -think aliases, /mcp)
+# FastAPI App (/health, /files/*, /v1/* proxy, /mcp)
 # ==============================================================================
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config v2.3-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
+        f"Config v2.4-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
         f"queue_maxsize={SSE_QUEUE_MAXSIZE} | keepalive={SSE_KEEPALIVE_SEC:.1f}s | "
         f"uvicorn_keepalive={UVICORN_KEEPALIVE_SEC}s | read_timeout={UPSTREAM_READ_TIMEOUT:.0f}s | "
         f"mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | repair_lora={USE_REPAIR_LORA} | mtp={ENABLE_MTP} | "
         f"loop_breaker={ENABLE_LOOP_BREAKER} | loopguard={USE_LOOPGUARD_TEMPLATE} | "
-        f"think_budget={THINK_HARD_BUDGET} | cloakbrowser={USE_CLOAKBROWSER}"
+        f"think_budget={THINK_HARD_BUDGET} | cloakbrowser={USE_CLOAKBROWSER} | "
+        f"ricks_skill={INSTALL_RICKS_SKILL} (blender={BLENDER_VERSION})"
     )
     threading.Thread(target=bootstrap_worker, daemon=True).start()
     yield
+    stop_all_jobs()
     stop_llama_server()
 
 
-app = FastAPI(title="SaladCloud Qwen4-35B-A3B Uncensored + MCP Gateway", lifespan=lifespan)
+app = FastAPI(
+    title="SaladCloud Qwen4-35B-A3B Uncensored + MCP + Ricks Clip Skill Gateway",
+    lifespan=lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -1050,12 +1709,31 @@ def verify_mcp_auth(authorization: Optional[str]) -> None:
     _check_bearer(authorization, MCP_TOKEN or API_KEY, "Invalid MCP_TOKEN")
 
 
+def verify_file_auth(authorization: Optional[str], query_token: Optional[str]) -> None:
+    expected = MCP_TOKEN or API_KEY
+    if not expected:
+        return
+    if query_token and hmac.compare_digest(query_token.strip(), expected):
+        return
+    _check_bearer(authorization, expected, "Invalid file token (pass ?token=MCP_TOKEN or Bearer header)")
+
+
+def _remember_request_origin(request: Request) -> None:
+    if PUBLIC_BASE_URL:
+        return
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
+    if not host or host.startswith("127.0.0.1") or host.startswith("localhost"):
+        return
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    RUNTIME["detected_base_url"] = f"{proto}://{host}"
+
+
 @app.get("/")
 async def root() -> JSONResponse:
     return JSONResponse(
         {
             "service": "salad-qwen4-mcp",
-            "version": "2.3.0",
+            "version": "2.4.0",
             "ready": RUNTIME["ready"],
             "phase": RUNTIME["phase"],
             "hf_repo": HF_REPO,
@@ -1070,6 +1748,13 @@ async def root() -> JSONResponse:
             "mtp_active": RUNTIME["mtp_active"],
             "lazy_mode_active": RUNTIME["lazy_mode_active"],
             "browser_ready": RUNTIME["browser_ready"],
+            "ricks_ready": RUNTIME["ricks_ready"],
+            "ricks_phase": RUNTIME["ricks_phase"],
+            "ricks_error": RUNTIME["ricks_error"],
+            "blender_version": RUNTIME["blender_version"],
+            "node_version": RUNTIME["node_version"],
+            "ffmpeg_ready": RUNTIME["ffmpeg_ready"],
+            "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
             "model": RUNTIME["served_model"],
             "think_model": RUNTIME["think_model"],
             "ctx": RUNTIME["chosen_ctx"],
@@ -1091,6 +1776,7 @@ async def health() -> JSONResponse:
                 "status": "starting",
                 "phase": RUNTIME["phase"],
                 "gpu_profile": RUNTIME["gpu_profile"],
+                "ricks_phase": RUNTIME["ricks_phase"],
                 "error": RUNTIME["error"],
             },
         )
@@ -1098,7 +1784,7 @@ async def health() -> JSONResponse:
         status_code=200,
         content={
             "status": "ok",
-            "version": "2.3.0",
+            "version": "2.4.0",
             "hf_repo": HF_REPO,
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
@@ -1111,6 +1797,12 @@ async def health() -> JSONResponse:
             "sse_queue_maxsize": SSE_QUEUE_MAXSIZE,
             "sse_keepalive_sec": SSE_KEEPALIVE_SEC,
             "browser_ready": RUNTIME["browser_ready"],
+            "ricks_ready": RUNTIME["ricks_ready"],
+            "ricks_phase": RUNTIME["ricks_phase"],
+            "blender_version": RUNTIME["blender_version"],
+            "node_version": RUNTIME["node_version"],
+            "ffmpeg_ready": RUNTIME["ffmpeg_ready"],
+            "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
         },
     )
 
@@ -1120,6 +1812,147 @@ async def well_known_not_found(_path: str) -> JSONResponse:
     return JSONResponse(status_code=404, content={"error": "OAuth not configured; use Bearer token."})
 
 
+# ==============================================================================
+# Token-Protected /files Browser & MP4/PNG Range-Streaming Download Routes
+# ==============================================================================
+def _collect_workspace_files(
+    subdir: str = "",
+    ext_filter: str = "",
+    recursive: bool = True,
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
+    base_dir, _ = _resolve_workspace_safe(subdir)
+    if not base_dir.exists() or not base_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Directory not found: {subdir or '/'}")
+
+    exts = {
+        (e.strip().lower() if e.strip().startswith(".") else "." + e.strip().lower())
+        for e in ext_filter.split(",")
+        if e.strip()
+    }
+    ws_root = WORKSPACE_DIR.resolve()
+    items: List[Dict[str, Any]] = []
+    skip_dirs = {"node_modules", ".git", "__pycache__", ".cache"}
+
+    if recursive:
+        for cur_root, dirnames, filenames in os.walk(base_dir):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            for fn in filenames:
+                p = Path(cur_root) / fn
+                if exts and p.suffix.lower() not in exts:
+                    continue
+                try:
+                    st = p.stat()
+                    rel = p.resolve().relative_to(ws_root).as_posix()
+                except Exception:
+                    continue
+                items.append(
+                    {
+                        "path": rel,
+                        "name": fn,
+                        "size_bytes": st.st_size,
+                        "size_mb": round(st.st_size / (1024 * 1024), 2),
+                        "mtime": int(st.st_mtime),
+                        "preview_url": _build_file_download_url(rel, download=False),
+                        "download_url": _build_file_download_url(rel, download=True),
+                    }
+                )
+    else:
+        for p in sorted(base_dir.iterdir(), key=lambda x: x.name):
+            if not p.is_file():
+                continue
+            if exts and p.suffix.lower() not in exts:
+                continue
+            try:
+                st = p.stat()
+                rel = p.resolve().relative_to(ws_root).as_posix()
+            except Exception:
+                continue
+            items.append(
+                {
+                    "path": rel,
+                    "name": p.name,
+                    "size_bytes": st.st_size,
+                    "size_mb": round(st.st_size / (1024 * 1024), 2),
+                    "mtime": int(st.st_mtime),
+                    "preview_url": _build_file_download_url(rel, download=False),
+                    "download_url": _build_file_download_url(rel, download=True),
+                }
+            )
+
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return items[:limit]
+
+
+def _render_files_html(items: List[Dict[str, Any]], subdir: str, ext_filter: str) -> str:
+    rows = []
+    for it in items:
+        rel_esc = html_lib.escape(it["path"])
+        prev_esc = html_lib.escape(it["preview_url"], quote=True)
+        dl_esc = html_lib.escape(it["download_url"], quote=True)
+        rows.append(
+            f"<li><div class='p'>{rel_esc}</div>"
+            f"<div class='m'>{it['size_mb']:.2f} MB — "
+            f"<a href='{prev_esc}'>Preview</a> · <a href='{dl_esc}'>Download</a></div></li>"
+        )
+    body = "".join(rows) or "<li class='m'>No matching files in /workspace yet.</li>"
+    title = html_lib.escape(f"/workspace/{subdir}".rstrip("/"))
+    filt = f" (filter: {html_lib.escape(ext_filter)})" if ext_filter else ""
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>Files — {title}</title>"
+        "<style>body{background:#0f1115;color:#e6edf3;font-family:-apple-system,sans-serif;padding:16px;margin:0}"
+        "h2{font-size:18px;margin:0 0 12px}ul{list-style:none;padding:0;margin:0}"
+        "li{padding:12px;margin-bottom:8px;background:#161b22;border-radius:10px;border:1px solid #262c36}"
+        ".p{font-size:14px;word-break:break-all;font-weight:600}.m{font-size:13px;color:#8b949e;margin-top:6px}"
+        "a{color:#58a6ff;text-decoration:none;font-weight:600}</style></head><body>"
+        f"<h2>{title}{filt} ({len(items)})</h2><ul>{body}</ul></body></html>"
+    )
+
+
+@app.get("/files")
+async def list_workspace_files(
+    request: Request,
+    subdir: str = Query(default=""),
+    ext: str = Query(default=""),
+    recursive: bool = Query(default=True),
+    html: bool = Query(default=False),
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_file_auth(authorization, token)
+    _remember_request_origin(request)
+    items = _collect_workspace_files(subdir=subdir, ext_filter=ext, recursive=recursive)
+    if html:
+        return HTMLResponse(_render_files_html(items, subdir, ext))
+    return JSONResponse({"workspace": str(WORKSPACE_DIR), "count": len(items), "files": items})
+
+
+@app.get("/files/{file_path:path}")
+async def serve_workspace_file(
+    file_path: str,
+    download: bool = Query(default=False),
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_file_auth(authorization, token)
+    target, _ = _resolve_workspace_safe(file_path)
+    if not target.exists():
+        raise HTTPException(status_code=404, detail=f"File not found: {file_path}")
+    if target.is_dir():
+        raise HTTPException(status_code=400, detail="Path is a directory; use /files?subdir=...")
+
+    media_type, _ = mimetypes.guess_type(str(target))
+    media_type = media_type or "application/octet-stream"
+    if download:
+        return FileResponse(path=str(target), media_type=media_type, filename=target.name)
+    return FileResponse(path=str(target), media_type=media_type)
+
+
+# ==============================================================================
+# OpenAI-Compatible /v1/* Proxy (Fast & -think Aliases)
+# ==============================================================================
 @app.get("/v1/models")
 async def list_models(authorization: Optional[str] = Header(default=None)) -> JSONResponse:
     verify_api_auth(authorization)
@@ -1426,7 +2259,7 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
                 "result": {
                     "protocolVersion": client_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.3.0"},
+                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.4.0"},
                 },
             },
             str(uuid.uuid4()),
@@ -1443,7 +2276,11 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
         tool_args = params.get("arguments") or {}
         t_mcp = time.time()
         target_hint = str(
-            tool_args.get("command") or tool_args.get("path") or tool_args.get("url") or ""
+            tool_args.get("command")
+            or tool_args.get("path")
+            or tool_args.get("url")
+            or tool_args.get("job_id")
+            or ""
         )[:80].replace("\n", " ")
         log(f"MCP start tool={tool_name} target={target_hint!r}")
         output, is_err = await asyncio.to_thread(execute_mcp_tool, tool_name, tool_args)
@@ -1492,6 +2329,7 @@ async def mcp_post(
     mcp_session_id: Optional[str] = Header(default=None, alias="Mcp-Session-Id"),
 ) -> Response:
     verify_mcp_auth(authorization)
+    _remember_request_origin(request)
     try:
         payload = await request.json()
     except Exception:
