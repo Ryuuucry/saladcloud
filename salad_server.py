@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Skills + Cloudflare Tunnel + /files (v2.7).
+"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Skills + Cloudflare Tunnel + /files (v2.7.1).
 
 Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), and 48 GB+ GPUs:
 - Targets AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF (v6 + shared rank-8 Repair LoRA)
@@ -29,6 +29,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -123,6 +124,7 @@ ENABLE_CLOUDFLARED = env_bool("ENABLE_CLOUDFLARED", True)
 CLOUDFLARE_TUNNEL_TOKEN = os.getenv("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
 CLOUDFLARED_PROTOCOL = os.getenv("CLOUDFLARED_PROTOCOL", "http2").strip().lower()
 CLOUDFLARED_BIN_URL = os.getenv("CLOUDFLARED_BIN_URL", "").strip()
+CLOUDFLARED_ORIGIN_URL = os.getenv("CLOUDFLARED_ORIGIN_URL", "").strip()
 
 THINK_HARD_BUDGET = max(0, int(os.getenv("THINK_HARD_BUDGET", "1024")))
 SSE_KEEPALIVE_SEC = env_float(("KEEPALIVE_INTERVAL", "SSE_KEEPALIVE_SEC"), 10.0)
@@ -361,7 +363,7 @@ def trigger_salad_reallocate(reason: str) -> bool:
 # ==============================================================================
 def fetch_hf_repo_files(repo_id: str) -> List[str]:
     api_url = f"https://huggingface.co/api/models/{repo_id}"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.7"})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.7.1"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         meta = json.loads(resp.read().decode("utf-8"))
     return [s["rfilename"] for s in meta.get("siblings", []) if s.get("rfilename")]
@@ -446,7 +448,7 @@ def download_hf_file(
     total_bytes = 0
     try:
         head_req = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.7"}
+            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.7.1"}
         )
         with urllib.request.urlopen(head_req, timeout=20) as hresp:
             total_bytes = int(hresp.headers.get("Content-Length", "0"))
@@ -458,7 +460,7 @@ def download_hf_file(
         return dest
 
     set_phase(f"Downloading {dest.name} ({total_bytes / 1e9:.2f} GB)...")
-    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.7"})
+    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.7.1"})
     start_ts = time.time()
     last_log_ts = start_ts
     downloaded = 0
@@ -568,7 +570,7 @@ def _install_blender_52() -> str:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.7"},
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.7.1"},
             )
             with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out:
                 if getattr(resp, "status", 200) != 200:
@@ -908,7 +910,7 @@ def _ensure_cloudflared_bin() -> str:
     log(f"cloudflared: downloading binary from {url} ...")
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.7"},
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.7.1"},
     )
     with urllib.request.urlopen(req, timeout=90) as resp, open(part, "wb") as out:
         if getattr(resp, "status", 200) != 200:
@@ -928,14 +930,36 @@ def _ensure_cloudflared_bin() -> str:
     return str(target)
 
 
-def _build_cloudflared_cmd(cf_bin: str) -> List[str]:
+def _resolve_cloudflared_origin() -> str:
+    """Detects whether Uvicorn is reachable on [::1] or 127.0.0.1 (fixes IPv6-only 502 Bad Gateway)."""
+    if CLOUDFLARED_ORIGIN_URL:
+        return CLOUDFLARED_ORIGIN_URL
+
+    # When HOST is "::", prefer IPv6 loopback [::1] first, then fall back to 127.0.0.1
+    probes = (
+        [(socket.AF_INET6, "::1", f"http://[::1]:{PORT}"), (socket.AF_INET, "127.0.0.1", f"http://127.0.0.1:{PORT}")]
+        if ":" in HOST
+        else [(socket.AF_INET, "127.0.0.1", f"http://127.0.0.1:{PORT}"), (socket.AF_INET6, "::1", f"http://[::1]:{PORT}")]
+    )
+    for family, addr, url in probes:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(1.5)
+                s.connect((addr, PORT))
+                return url
+        except OSError:
+            continue
+    return probes[0][2]
+
+
+def _build_cloudflared_cmd(cf_bin: str, origin_url: Optional[str] = None) -> List[str]:
     cmd = [cf_bin, "tunnel", "--no-autoupdate"]
     if CLOUDFLARED_PROTOCOL in ("http2", "quic", "auto"):
         cmd.extend(["--protocol", CLOUDFLARED_PROTOCOL])
     if CLOUDFLARE_TUNNEL_TOKEN:
         cmd.extend(["run", "--token", CLOUDFLARE_TUNNEL_TOKEN])
     else:
-        cmd.extend(["--url", f"http://127.0.0.1:{PORT}"])
+        cmd.extend(["--url", origin_url or _resolve_cloudflared_origin()])
     return cmd
 
 
@@ -964,7 +988,8 @@ def run_cloudflared_supervisor() -> None:
         proc: Optional[subprocess.Popen] = None
         try:
             cf_bin = _ensure_cloudflared_bin()
-            cmd = _build_cloudflared_cmd(cf_bin)
+            origin_url = _resolve_cloudflared_origin()
+            cmd = _build_cloudflared_cmd(cf_bin, origin_url=origin_url)
             mode = "named" if CLOUDFLARE_TUNNEL_TOKEN else "quick"
             RUNTIME["tunnel_mode"] = mode
             RUNTIME["tunnel_error"] = None
@@ -975,7 +1000,7 @@ def run_cloudflared_supervisor() -> None:
 
             log(
                 f"cloudflared: starting {mode} tunnel (protocol={CLOUDFLARED_PROTOCOL}, "
-                f"origin=http://127.0.0.1:{PORT})..."
+                f"origin={origin_url})..."
             )
             proc = subprocess.Popen(
                 cmd,
@@ -1982,7 +2007,7 @@ def detect_degenerate_loop(buffer: str) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config v2.7-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
+        f"Config v2.7.1-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
         f"queue_maxsize={SSE_QUEUE_MAXSIZE} | keepalive={SSE_KEEPALIVE_SEC:.1f}s | "
         f"uvicorn_keepalive={UVICORN_KEEPALIVE_SEC}s | read_timeout={UPSTREAM_READ_TIMEOUT:.0f}s | "
         f"mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | repair_lora={USE_REPAIR_LORA} | mtp={ENABLE_MTP} | "
@@ -2062,7 +2087,7 @@ async def root() -> JSONResponse:
     return JSONResponse(
         {
             "service": "salad-qwen4-mcp",
-            "version": "2.7.0",
+            "version": "2.7.1",
             "ready": RUNTIME["ready"],
             "phase": RUNTIME["phase"],
             "hf_repo": HF_REPO,
@@ -2127,7 +2152,7 @@ async def health() -> JSONResponse:
         status_code=200,
         content={
             "status": "ok",
-            "version": "2.7.0",
+            "version": "2.7.1",
             "hf_repo": HF_REPO,
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
@@ -2614,7 +2639,7 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
                 "result": {
                     "protocolVersion": client_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.7.0"},
+                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.7.1"},
                 },
             },
             str(uuid.uuid4()),
