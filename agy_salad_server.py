@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""agy_salad_server.py — Google Antigravity Remote Control + Blender 5.2 + VoiceStudio + Animation Skills + /files (v1.1.1).
+"""agy_salad_server.py — Google Antigravity Remote Control + Blender 5.2 + Fish Audio + Animation Skills + /files (v1.0.2).
 
 Standalone SaladCloud container server for using Google Antigravity (`agy`) with your own
 Google Antigravity account/tokens on a SaladCloud GPU (no local LLM / no 28 GB GGUF download):
-- Leaves 100% of GPU VRAM (e.g. 24 GB RTX 3090) free for Blender 5.2 LTS EEVEE & VoiceStudio TTS
+- Leaves 100% of GPU VRAM (e.g. 24 GB RTX 3090) free for Blender 5.2 LTS EEVEE & video rendering
 - Auto-installs Google Antigravity CLI (`agy`) in background
 - Detects Native Linux GPU vs WSL2 host immediately on boot so you know if EEVEE uses hardware GPU
-- Auto-installs shared video & audio prereqs (git, ffmpeg, python3-venv, libsndfile1, sox, Node.js 22 LTS, GL/EGL libs)
-- Auto-installs ALL THREE creative stacks (individually toggleable via env vars):
-  1) debpalash/VoiceStudio headless FastAPI backend on 127.0.0.1:3900 + skills/voicestudio/SKILL.md (`INSTALL_VOICESTUDIO`)
-  2) JosuaZxz/ricks-clip-skill + Blender 5.2 LTS (`INSTALL_RICKS_SKILL`, `BLENDER_VERSION`)
-  3) artemnovitckii/claude-animation-skills (`INSTALL_ANIMATION_SKILLS`, optional `ANIMATION_SKILLS_VOICE`)
-- Writes `/workspace/AGENTS.md` with exact skill paths, VoiceStudio API URL, and voice-approval workflow
-- Mobile-friendly Safari Web Dashboard (`/agy?token=...`) with live diagnostics, Voice Previews button,
-  PTY OAuth sign-in, and Remote Control management
+- Auto-installs shared video prereqs (git, ffmpeg, python3-venv, Node.js 22 LTS, Chromium/GL/EGL/libass libs)
+- Auto-installs BOTH animation skill suites (individually toggleable via env vars):
+  1) JosuaZxz/ricks-clip-skill + Blender 5.2 LTS (`INSTALL_RICKS_SKILL`, `BLENDER_VERSION`, `FISH_API_KEY`)
+  2) artemnovitckii/claude-animation-skills (`INSTALL_ANIMATION_SKILLS`, optional `ANIMATION_SKILLS_VOICE`)
+- Writes `/workspace/AGENTS.md` so Antigravity immediately knows skill paths, `FISH_API_KEY`, and `/files` delivery
+- Mobile-friendly Safari Web Dashboard (`/agy?token=...`) with live diagnostics, PTY OAuth sign-in,
+  and Remote Control management
 - Token-protected `/files` & `/files/{path}` Safari MP4/MP3 Range-streaming and download browser
 - Built-in Cloudflare Tunnel (`cloudflared`) with IPv6/IPv4 loopback auto-detection (no 502)
 """
@@ -80,19 +79,7 @@ AGY_INSTALL_URL = os.getenv("AGY_INSTALL_URL", "https://antigravity.google/cli/i
 AGY_AUTH_B64 = os.getenv("AGY_AUTH_B64", "").strip()
 AGY_AUTO_START_REMOTE = env_bool("AGY_AUTO_START_REMOTE", True)
 
-# Stack 1: debpalash/VoiceStudio (headless backend on localhost:3900 + skills/voicestudio/SKILL.md)
-INSTALL_VOICESTUDIO = env_bool("INSTALL_VOICESTUDIO", True)
-VOICESTUDIO_REPO = os.getenv(
-    "VOICESTUDIO_REPO", "https://github.com/debpalash/VoiceStudio.git"
-).strip()
-VOICESTUDIO_DIR = Path(os.getenv("VOICESTUDIO_DIR", "/workspace/VoiceStudio"))
-VOICESTUDIO_PORT = int(os.getenv("VOICESTUDIO_PORT", "3900"))
-VOICESTUDIO_API_KEY = (
-    os.getenv("VOICESTUDIO_API_KEY", "").strip()
-    or os.getenv("OMNIVOICE_API_KEY", "").strip()
-)
-
-# Stack 2: artemnovitckii/claude-animation-skills
+# Skill Suite 1: artemnovitckii/claude-animation-skills
 INSTALL_ANIMATION_SKILLS = env_bool("INSTALL_ANIMATION_SKILLS", True)
 ANIMATION_SKILLS_VOICE = env_bool("ANIMATION_SKILLS_VOICE", False)
 ANIMATION_SKILLS_IPV4 = env_bool("ANIMATION_SKILLS_IPV4", True)
@@ -103,7 +90,7 @@ ANIMATION_SKILLS_DIR = Path(
     os.getenv("ANIMATION_SKILLS_DIR", "/workspace/claude-animation-skills")
 )
 
-# Stack 3: JosuaZxz/ricks-clip-skill + Blender 5.2 LTS
+# Skill Suite 2: JosuaZxz/ricks-clip-skill + Blender 5.2 LTS
 INSTALL_RICKS_SKILL = env_bool("INSTALL_RICKS_SKILL", True)
 RICKS_REPO_URL = os.getenv(
     "RICKS_REPO_URL", "https://github.com/JosuaZxz/ricks-clip-skill.git"
@@ -122,22 +109,16 @@ CLOUDFLARED_ORIGIN_URL = os.getenv("CLOUDFLARED_ORIGIN_URL", "").strip()
 WORKSPACE_DIR = Path(os.getenv("WORKSPACE_DIR", "/workspace"))
 CLOUDFLARED_LOG_PATH = Path("/tmp/cloudflared.log")
 AGY_REMOTE_LOG_PATH = Path("/tmp/agy_remote.log")
-VOICESTUDIO_INSTALL_LOG = Path("/tmp/voicestudio_install.log")
-VOICESTUDIO_SERVER_LOG = Path("/tmp/voicestudio_server.log")
 
 SYS_INSTALL_LOCK = threading.Lock()
 PTY_LOCK = threading.Lock()
-VS_LOCK = threading.Lock()
 TUNNEL_STOP_EVENT = threading.Event()
-VS_STOP_EVENT = threading.Event()
 
-# Ensure ~/.local/bin and ~/.cargo/bin are always in PATH for `agy` and `uv`
+# Ensure ~/.local/bin is always in PATH for `agy`
 HOME_DIR = Path(os.path.expanduser("~"))
 LOCAL_BIN_DIR = HOME_DIR / ".local" / "bin"
-CARGO_BIN_DIR = HOME_DIR / ".cargo" / "bin"
-for extra_bin in (LOCAL_BIN_DIR, CARGO_BIN_DIR):
-    if str(extra_bin) not in os.environ.get("PATH", "").split(":"):
-        os.environ["PATH"] = f"{extra_bin}:{os.environ.get('PATH', '')}"
+if str(LOCAL_BIN_DIR) not in os.environ.get("PATH", "").split(":"):
+    os.environ["PATH"] = f"{LOCAL_BIN_DIR}:{os.environ.get('PATH', '')}"
 
 WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -155,7 +136,7 @@ TRYCLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.
 
 RUNTIME: Dict[str, Any] = {
     "service": "salad-antigravity",
-    "version": "1.1.1",
+    "version": "1.0.2",
     "phase": "initializing",
     "gpu_name": None,
     "vram_free_mib": 0,
@@ -175,12 +156,6 @@ RUNTIME: Dict[str, Any] = {
     "remote_status_text": "Not started yet",
     "remote_mode": None,
     "remote_proc": None,
-    "voicestudio_ready": False,
-    "voicestudio_phase": "disabled" if not INSTALL_VOICESTUDIO else "pending",
-    "voicestudio_url": f"http://127.0.0.1:{VOICESTUDIO_PORT}",
-    "voicestudio_skill_path": str(VOICESTUDIO_DIR / "skills" / "voicestudio" / "SKILL.md"),
-    "voicestudio_error": None,
-    "voicestudio_proc": None,
     "anim_skills_ready": False,
     "anim_skills_phase": "disabled" if not INSTALL_ANIMATION_SKILLS else "pending",
     "anim_skills_error": None,
@@ -348,19 +323,6 @@ def find_agy_bin() -> Optional[str]:
         str(LOCAL_BIN_DIR / "agy"),
         "/usr/local/bin/agy",
         "/root/.local/bin/agy",
-    ]:
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return None
-
-
-def find_uv_bin() -> Optional[str]:
-    for cand in [
-        shutil.which("uv"),
-        str(LOCAL_BIN_DIR / "uv"),
-        str(CARGO_BIN_DIR / "uv"),
-        "/usr/local/bin/uv",
-        "/root/.local/bin/uv",
     ]:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
@@ -681,14 +643,6 @@ def write_workspace_agents_md() -> None:
         if RUNTIME.get("is_wsl2")
         else "Native Linux NVIDIA GPU node — headless Blender 5.2 GPU EEVEE and CUDA are directly available."
     )
-    vs_section = (
-        f"- **VoiceStudio Local TTS Backend:** `http://127.0.0.1:{VOICESTUDIO_PORT}` (`/health`, `/openapi.json`)\n"
-        f"- **VoiceStudio Agent Skill:** `{VOICESTUDIO_DIR}/skills/voicestudio/SKILL.md`\n"
-        f"  - Prefer **VoxCPM** or **CosyVoice 3** (avoid default non-commercial OmniVoice) for clean narrator voices.\n"
-        f"  - For a popular Brian-style narrator, use VoiceStudio Voice Design (deep, calm, resonant American male narrator) or a matching built-in gallery voice.\n"
-        if INSTALL_VOICESTUDIO
-        else ""
-    )
     content = (
         f"{marker}\n"
         "# SaladCloud GPU Video Rendering Workspace\n\n"
@@ -697,13 +651,11 @@ def write_workspace_agents_md() -> None:
         "## Installed Tools & Skills\n"
         "- **Blender 5.2 LTS** (`/usr/local/bin/blender`, headless GPU EEVEE enabled)\n"
         "- **Node.js 22 LTS** + **FFmpeg** + **faster-whisper** + **NumPy/SciPy/Pillow**\n"
-        f"{vs_section}"
+        "- **Fish Audio API:** `FISH_API_KEY` environment variable is available when configured\n"
         f"- **Ricks Clip Skill:** `{RICKS_DIR}/skills/ricks-clips-animation/SKILL.md` "
         f"and `{RICKS_DIR}/skills/brain-snack-animation/SKILL.md`\n"
         f"- **Claude Animation Skills:** `{ANIMATION_SKILLS_DIR}/skills/*/SKILL.md`\n\n"
-        "## Voice Verification & Output Rules\n"
-        "- When generating narration, save the assembled voiceover preview as `/workspace/<project-name>/voice_preview.mp3` "
-        "and STOP for user approval before rendering Blender frames (unless the user explicitly waived voice approval).\n"
+        "## Output & Download Rules\n"
         "- Save all finished `.mp4` videos, `.mp3` previews, and `.png` contact sheets inside `/workspace/<project-name>/`.\n"
         "- Any file saved under `/workspace` is immediately streamable and downloadable on the user's iPhone via `/files`.\n"
     )
@@ -711,222 +663,6 @@ def write_workspace_agents_md() -> None:
         agents_md.write_text(content, encoding="utf-8")
     except Exception as e:
         log(f"Could not write AGENTS.md: {e}")
-
-
-# ==============================================================================
-# VoiceStudio Headless Backend Installer, Skill Symlinker & Supervisor
-# ==============================================================================
-def _check_voicestudio_health(timeout: float = 2.5) -> bool:
-    url = f"http://127.0.0.1:{VOICESTUDIO_PORT}/health"
-    try:
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return getattr(resp, "status", 0) == 200
-    except Exception:
-        return False
-
-
-def _ensure_uv_installed() -> str:
-    uv_bin = find_uv_bin()
-    if uv_bin:
-        return uv_bin
-    log("VoiceStudio: installing uv package manager...")
-    res = subprocess.run(
-        ["bash", "-lc", "set -e; curl -LsSf https://astral.sh/uv/install.sh | sh"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"uv install failed: {(res.stderr or res.stdout)[-400:]}")
-    uv_bin = find_uv_bin()
-    if not uv_bin:
-        raise RuntimeError("uv binary not found after install script completed.")
-    return uv_bin
-
-
-def _link_voicestudio_skill() -> None:
-    src = VOICESTUDIO_DIR / "skills" / "voicestudio"
-    if not (src / "SKILL.md").is_file():
-        return
-    targets = [
-        WORKSPACE_DIR / ".agents" / "skills" / "voicestudio",
-        WORKSPACE_DIR / ".claude" / "skills" / "voicestudio",
-        HOME_DIR / ".gemini" / "antigravity" / "skills" / "voicestudio",
-    ]
-    for dst in targets:
-        try:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.is_symlink() or dst.exists():
-                if dst.is_symlink():
-                    dst.unlink()
-                else:
-                    continue
-            dst.symlink_to(src)
-        except Exception as e:
-            log(f"VoiceStudio: could not link skill to {dst}: {e}")
-
-
-def stop_voicestudio() -> None:
-    VS_STOP_EVENT.set()
-    with VS_LOCK:
-        proc = RUNTIME.get("voicestudio_proc")
-        if proc and proc.poll() is None:
-            _kill_proc_group(proc)
-        RUNTIME["voicestudio_proc"] = None
-    RUNTIME["voicestudio_ready"] = False
-
-
-def _run_voicestudio_supervisor() -> None:
-    uv_bin = find_uv_bin()
-    if not uv_bin:
-        RUNTIME["voicestudio_phase"] = "failed"
-        RUNTIME["voicestudio_error"] = "uv binary missing when launching VoiceStudio server"
-        return
-
-    backoff = 5.0
-    while not VS_STOP_EVENT.is_set():
-        proc: Optional[subprocess.Popen] = None
-        try:
-            env = dict(os.environ)
-            backend_dir = str(VOICESTUDIO_DIR / "backend")
-            env["PYTHONPATH"] = (
-                f"{backend_dir}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else backend_dir
-            )
-            if VOICESTUDIO_API_KEY:
-                env["OMNIVOICE_API_KEY"] = VOICESTUDIO_API_KEY
-            cmd = [
-                uv_bin,
-                "run",
-                "--no-sync",
-                "uvicorn",
-                "backend.main:app",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(VOICESTUDIO_PORT),
-            ]
-            RUNTIME["voicestudio_phase"] = "starting_server"
-            RUNTIME["voicestudio_error"] = None
-            log(f"VoiceStudio: starting headless backend on 127.0.0.1:{VOICESTUDIO_PORT} ...")
-            with open(VOICESTUDIO_SERVER_LOG, "a", encoding="utf-8", buffering=1) as log_fh:
-                log_fh.write(f"\n[{time.strftime('%H:%M:%S')}] $ {' '.join(cmd)}\n")
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(VOICESTUDIO_DIR),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            with VS_LOCK:
-                RUNTIME["voicestudio_proc"] = proc
-
-            # Poll /health for up to 120s while FastAPI boots
-            ready = False
-            deadline = time.time() + 120.0
-            while time.time() < deadline and not VS_STOP_EVENT.is_set():
-                if proc.poll() is not None:
-                    break
-                if _check_voicestudio_health():
-                    ready = True
-                    break
-                time.sleep(2.0)
-
-            if ready:
-                RUNTIME["voicestudio_ready"] = True
-                RUNTIME["voicestudio_phase"] = "ready"
-                backoff = 5.0
-                log(f"VoiceStudio READY | url=http://127.0.0.1:{VOICESTUDIO_PORT} | skill={RUNTIME['voicestudio_skill_path']}")
-                while proc.poll() is None and not VS_STOP_EVENT.is_set():
-                    time.sleep(3.0)
-            else:
-                if proc.poll() is None:
-                    _kill_proc_group(proc)
-                RUNTIME["voicestudio_error"] = (
-                    f"VoiceStudio did not pass /health on :{VOICESTUDIO_PORT}:\n{tail_file(VOICESTUDIO_SERVER_LOG, 18)}"
-                )
-                log(f"VoiceStudio health check failed on :{VOICESTUDIO_PORT}")
-
-            rc = proc.poll()
-            with VS_LOCK:
-                RUNTIME["voicestudio_proc"] = None
-            RUNTIME["voicestudio_ready"] = False
-            if VS_STOP_EVENT.is_set():
-                break
-            RUNTIME["voicestudio_phase"] = "restarting"
-            if not RUNTIME["voicestudio_error"]:
-                RUNTIME["voicestudio_error"] = (
-                    f"VoiceStudio exited with code {rc}:\n{tail_file(VOICESTUDIO_SERVER_LOG, 18)}"
-                )
-        except Exception as e:
-            RUNTIME["voicestudio_ready"] = False
-            RUNTIME["voicestudio_phase"] = "restarting"
-            RUNTIME["voicestudio_error"] = str(e)
-            if proc and proc.poll() is None:
-                _kill_proc_group(proc)
-            with VS_LOCK:
-                RUNTIME["voicestudio_proc"] = None
-
-        if VS_STOP_EVENT.wait(backoff):
-            break
-        backoff = min(backoff * 1.5, 30.0)
-
-
-def _install_voicestudio() -> None:
-    if not INSTALL_VOICESTUDIO:
-        RUNTIME["voicestudio_phase"] = "disabled"
-        return
-    try:
-        RUNTIME["voicestudio_error"] = None
-        RUNTIME["voicestudio_phase"] = "installing_uv"
-        uv_bin = _ensure_uv_installed()
-
-        RUNTIME["voicestudio_phase"] = "cloning_repo"
-        if not (VOICESTUDIO_DIR / "pyproject.toml").is_file():
-            if VOICESTUDIO_DIR.exists():
-                shutil.rmtree(VOICESTUDIO_DIR, ignore_errors=True)
-            VOICESTUDIO_DIR.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                ["git", "clone", "--depth", "1", VOICESTUDIO_REPO, str(VOICESTUDIO_DIR)],
-                check=True,
-                timeout=180,
-            )
-
-        _link_voicestudio_skill()
-
-        RUNTIME["voicestudio_phase"] = "syncing_python_env"
-        log("VoiceStudio: running uv sync for headless Python CUDA backend (first boot may take 2–4 min)...")
-        with open(VOICESTUDIO_INSTALL_LOG, "w", encoding="utf-8") as fh:
-            res = subprocess.run(
-                [uv_bin, "sync", "--frozen"],
-                cwd=str(VOICESTUDIO_DIR),
-                stdout=fh,
-                stderr=subprocess.STDOUT,
-                timeout=900,
-            )
-            if res.returncode != 0:
-                fh.write("\n--- Retrying uv sync without --frozen ---\n")
-                res = subprocess.run(
-                    [uv_bin, "sync"],
-                    cwd=str(VOICESTUDIO_DIR),
-                    stdout=fh,
-                    stderr=subprocess.STDOUT,
-                    timeout=900,
-                )
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"uv sync exited {res.returncode}:\n{tail_file(VOICESTUDIO_INSTALL_LOG, 20)}"
-            )
-
-        VS_STOP_EVENT.clear()
-        threading.Thread(target=_run_voicestudio_supervisor, daemon=True).start()
-    except Exception as e:
-        RUNTIME["voicestudio_ready"] = False
-        RUNTIME["voicestudio_phase"] = "failed"
-        RUNTIME["voicestudio_error"] = str(e)
-        log(f"VoiceStudio install failed: {e}")
 
 
 # ==============================================================================
@@ -975,7 +711,7 @@ def _install_blender_52() -> str:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.1.1"},
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.0.2"},
             )
             with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out:
                 if getattr(resp, "status", 200) != 200:
@@ -1064,7 +800,7 @@ def _install_agy_cli() -> None:
 
 
 def _ensure_shared_video_prereqs() -> None:
-    log("Installing shared prerequisites (git, ffmpeg, python3-venv, libsndfile1, sox, Node 22 LTS, GL/EGL libs)...")
+    log("Installing shared prerequisites (git, ffmpeg, python3-venv, Node 22 LTS, Chromium/GL/EGL libs)...")
     with SYS_INSTALL_LOCK:
         subprocess.run(
             [
@@ -1072,7 +808,7 @@ def _ensure_shared_video_prereqs() -> None:
                 "-c",
                 "set -e; apt-get update -qq; "
                 "apt-get install -y -qq "
-                "git ffmpeg xz-utils gnupg xvfb python3-venv libsndfile1 sox "
+                "git ffmpeg xz-utils gnupg xvfb python3-venv "
                 "libegl1 libgl1 libx11-6 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libxrender1 "
                 "libass9 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 "
                 "libxcomposite1 libxdamage1 libxrandr2 libgbm1 >/dev/null; "
@@ -1201,21 +937,16 @@ def bootstrap_worker() -> None:
     RUNTIME["phase"] = "installing_agy"
     _install_agy_cli()
 
-    # 2. Install shared prereqs + Ricks + Animation Skills + VoiceStudio in background
-    if INSTALL_ANIMATION_SKILLS or INSTALL_RICKS_SKILL or INSTALL_VOICESTUDIO:
+    # 2. Install shared video prereqs + both skill suites in background
+    if INSTALL_ANIMATION_SKILLS or INSTALL_RICKS_SKILL:
         RUNTIME["phase"] = "installing_skills"
         try:
             if INSTALL_ANIMATION_SKILLS:
                 RUNTIME["anim_skills_phase"] = "installing_system_deps"
             if INSTALL_RICKS_SKILL:
                 RUNTIME["ricks_phase"] = "installing_system_deps"
-            if INSTALL_VOICESTUDIO:
-                RUNTIME["voicestudio_phase"] = "installing_system_deps"
-
             _ensure_shared_video_prereqs()
-            # Install Ricks/Blender first, then VoiceStudio, then Animation Skills
             _install_ricks_clip_skill()
-            _install_voicestudio()
             _install_claude_animation_skills()
         except Exception as e:
             log(f"Skill suite install error: {e}")
@@ -1225,9 +956,6 @@ def bootstrap_worker() -> None:
             if INSTALL_RICKS_SKILL and not RUNTIME["ricks_ready"]:
                 RUNTIME["ricks_phase"] = "failed"
                 RUNTIME["ricks_error"] = str(e)
-            if INSTALL_VOICESTUDIO and not RUNTIME["voicestudio_ready"]:
-                RUNTIME["voicestudio_phase"] = "failed"
-                RUNTIME["voicestudio_error"] = str(e)
 
     RUNTIME["phase"] = "ready"
     log("ALL BOOTSTRAP TASKS COMPLETE.")
@@ -1256,7 +984,7 @@ def _ensure_cloudflared_bin() -> str:
     part = Path("/tmp/cloudflared.part")
     RUNTIME["tunnel_phase"] = "downloading_binary"
     req = urllib.request.Request(
-        url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.1.1"}
+        url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.0.2"}
     )
     with urllib.request.urlopen(req, timeout=90) as resp, open(part, "wb") as out:
         shutil.copyfileobj(resp, out, length=2 * 1024 * 1024)
@@ -1352,7 +1080,6 @@ def run_cloudflared_supervisor() -> None:
                             log(
                                 "\n================================================================\n"
                                 f"ANTIGRAVITY DASHBOARD : {t_url}/agy?token=<ADMIN_TOKEN>\n"
-                                f"VOICE PREVIEWS        : {t_url}/files?html=1&ext=.mp3,.wav&token=<ADMIN_TOKEN>\n"
                                 f"SAFARI VIDEO INBOX    : {t_url}/files?html=1&ext=.mp4,.png&token=<ADMIN_TOKEN>\n"
                                 f"HEALTH CHECK          : {t_url}/health\n"
                                 "================================================================"
@@ -1575,7 +1302,7 @@ def _render_agy_dashboard(token_val: str) -> str:
 </style>
 </head>
 <body>
-  <h1>SaladCloud × Google Antigravity <span style="font-size:12px;color:#8b949e">v1.1.1</span></h1>
+  <h1>SaladCloud × Google Antigravity <span style="font-size:12px;color:#8b949e">v1.0.2</span></h1>
 
   <div class="card">
     <h2>System & Skill Readiness</h2>
@@ -1666,9 +1393,9 @@ async function refresh() {{
       pill("Antigravity CLI", stateOf(d.agy_ready, d.agy_phase), d.agy_ready ? (d.agy_version || "ready") : d.agy_phase),
       pill("Google Sign-In", d.agy_logged_in ? "ok" : "warn", d.agy_logged_in ? "Signed In" : "Not signed in"),
       pill("Remote Control", d.remote_running ? "ok" : "warn", d.remote_running ? `Online (${{d.remote_device_name}})` : "Offline"),
-      pill("VoiceStudio (:3900)", stateOf(d.voicestudio_ready, d.voicestudio_phase), d.voicestudio_ready ? "Ready + Skill" : d.voicestudio_phase),
       pill("Blender 5.2 + Ricks", stateOf(d.ricks_ready, d.ricks_phase), d.ricks_ready ? (d.blender_version || "ready") : d.ricks_phase),
       pill("Animation Skills", stateOf(d.anim_skills_ready, d.anim_skills_phase), d.anim_skills_ready ? "Ready" : d.anim_skills_phase),
+      pill("Fish Audio Key", d.fish_api_key_set ? "ok" : "warn", d.fish_api_key_set ? "Configured" : "Not set"),
       pill("Cloudflare Tunnel", stateOf(d.tunnel_ready, d.tunnel_phase), d.tunnel_ready ? "Ready" : d.tunnel_phase),
       pill("Disk Free", d.disk_free_gb > 15 ? "ok" : "warn", `${{d.disk_free_gb}} GB free`)
     ].join("");
@@ -1678,7 +1405,6 @@ async function refresh() {{
 
     const errs = [];
     if (d.agy_error) errs.push("[agy] " + d.agy_error);
-    if (d.voicestudio_error) errs.push("[voicestudio] " + d.voicestudio_error);
     if (d.ricks_error) errs.push("[ricks] " + d.ricks_error);
     if (d.anim_skills_error) errs.push("[anim_skills] " + d.anim_skills_error);
     const errBox = document.getElementById("errBox");
@@ -1771,8 +1497,7 @@ setInterval(refresh, 3000);
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config agy_salad_server v1.1.1 | device={AGY_DEVICE_NAME} | "
-        f"voicestudio={INSTALL_VOICESTUDIO} (port={VOICESTUDIO_PORT}) | "
+        f"Config agy_salad_server v1.0.2 | device={AGY_DEVICE_NAME} | "
         f"anim_skills={INSTALL_ANIMATION_SKILLS} (voice={ANIMATION_SKILLS_VOICE}) | "
         f"ricks_skill={INSTALL_RICKS_SKILL} (blender={BLENDER_VERSION}) | "
         f"cloudflared={ENABLE_CLOUDFLARED} (mode={RUNTIME['tunnel_mode']})"
@@ -1782,12 +1507,11 @@ async def lifespan(_app: FastAPI):
         threading.Thread(target=run_cloudflared_supervisor, daemon=True).start()
     yield
     stop_cloudflared()
-    stop_voicestudio()
     with PTY_LOCK:
         _close_pty_locked()
 
 
-app = FastAPI(title="SaladCloud Google Antigravity + VoiceStudio + Render Workstation", lifespan=lifespan)
+app = FastAPI(title="SaladCloud Google Antigravity + Render Workstation", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -1819,10 +1543,6 @@ def health() -> JSONResponse:
             "agy_logged_in": RUNTIME["agy_logged_in"],
             "remote_running": RUNTIME["remote_running"],
             "remote_device_name": RUNTIME["remote_device_name"],
-            "voicestudio_ready": RUNTIME["voicestudio_ready"],
-            "voicestudio_phase": RUNTIME["voicestudio_phase"],
-            "voicestudio_url": RUNTIME["voicestudio_url"],
-            "voicestudio_skill_path": RUNTIME["voicestudio_skill_path"],
             "anim_skills_ready": RUNTIME["anim_skills_ready"],
             "anim_skills_phase": RUNTIME["anim_skills_phase"],
             "ricks_ready": RUNTIME["ricks_ready"],
@@ -1878,10 +1598,6 @@ def api_status(
             "remote_running": RUNTIME["remote_running"],
             "remote_device_name": RUNTIME["remote_device_name"],
             "remote_status_text": RUNTIME["remote_status_text"],
-            "voicestudio_ready": RUNTIME["voicestudio_ready"],
-            "voicestudio_phase": RUNTIME["voicestudio_phase"],
-            "voicestudio_url": RUNTIME["voicestudio_url"],
-            "voicestudio_error": RUNTIME["voicestudio_error"],
             "anim_skills_ready": RUNTIME["anim_skills_ready"],
             "anim_skills_phase": RUNTIME["anim_skills_phase"],
             "anim_skills_error": RUNTIME["anim_skills_error"],
