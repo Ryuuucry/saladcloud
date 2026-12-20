@@ -1,22 +1,16 @@
 #!/usr/bin/env python3
-"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Skills + Cloudflare Tunnel + /files (v2.7.1).
+"""salad_server.py — Lean AI Gateway + Mobile /chat Web UI (OpenRouter & Local Qwen4) + Tools + Cloudflare Tunnel (v3.0).
 
-Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), and 48 GB+ GPUs:
-- Targets AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF (v6 + shared rank-8 Repair LoRA)
-- Auto GPU & disk-aware variant selection (IQ3_S-GSQ on 24 GB, IQ4_XS-GSQ on 32 GB, Q4_K_M-GSQ on 48 GB+)
-- PLE CPU offload (-ot per_layer_token_embd=CPU), smart lazy-mmap RAM threshold, optional MTP
-- Exposes fast (`qwen4-35b-a3b`) and thinking (`qwen4-35b-a3b-think`) OpenAI /v1 aliases
-- Uvicorn timeout_keep_alive=120, SSE Queue maxsize=512, 30s put timeout, non-dropping sentinel close
-- 120s upstream read timeout + Turn start / TTFT / Turn done + MCP start/done latency logging
-- Safe bash -c execution with start_new_session/killpg + 12,000-char head+tail output capping
-- Non-crashing IMDS reallocate (never os._exit(1) on HTTP 500)
-- Background auto-installer for BOTH skill suites (individually toggleable via env vars):
-  1) artemnovitckii/claude-animation-skills (`INSTALL_ANIMATION_SKILLS`, optional `ANIMATION_SKILLS_VOICE`)
-  2) JosuaZxz/ricks-clip-skill + Blender 5.2 LTS (`INSTALL_RICKS_SKILL`, `BLENDER_VERSION`, `FISH_API_KEY`)
-- Shared system prerequisites (git, ffmpeg, Node.js 22 LTS, Chromium/Playwright + GL/EGL/libass libs)
-- Async background job MCP tools (`start_job`, `check_job`, `stop_job`, `list_jobs`) to bypass 100s Gateway timeout
-- Token-protected `/files` & `/files/{path}` MP4/PNG download & Safari Range-streaming routes + `get_download_url` & `list_skills`
-- Built-in Cloudflare Tunnel (`cloudflared`) supervisor: zero-config Quick Tunnel (`trycloudflare.com`) or Named Tunnel (`CLOUDFLARE_TUNNEL_TOKEN`)
+Clean, AI-only SaladCloud server (Blender / animation-skills removed):
+- Built-in mobile-friendly `/chat` Web UI for iPhone Safari (dark mode, streaming, collapsible tool cards, persistent sessions)
+- Direct OpenRouter API integration (`OPENROUTER_API_KEY`, live model picker, reasoning display, error handling)
+- `SKIP_LOCAL_LLM=true` mode: skips 28 GB GGUF download & llama-server so container boots in seconds
+- Optional local `AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF` (when `SKIP_LOCAL_LLM=false`)
+- Server-side agentic tool loop with hard `MAX_TOOL_ROUNDS_PER_TURN` cap (default 8) so tool calls never hang or runaway
+- 1-tap & auto **Compress Chat** (`/api/chat/compress`) to keep context compact and fast
+- Full container tools (`run_command`, `start_job`, `check_job`, `stop_job`, `list_jobs`, `read_file`, `write_file`, `list_dir`, `get_download_url`, optional `browse_url` via CloakBrowser)
+- Token-protected `/files` & `/files/{path}` preview/download routes
+- Built-in Cloudflare Tunnel (`cloudflared`) supervisor with auto `[::1]` / `127.0.0.1` origin probing
 """
 
 import asyncio
@@ -76,6 +70,32 @@ API_KEY = os.getenv("API_KEY", "").strip()
 MCP_TOKEN = os.getenv("MCP_TOKEN", "").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
 
+# OpenRouter & Local LLM Mode
+SKIP_LOCAL_LLM = env_bool("SKIP_LOCAL_LLM", False)
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip().rstrip("/")
+OPENROUTER_DEFAULT_MODEL = os.getenv("OPENROUTER_DEFAULT_MODEL", "qwen/qwen3-coder").strip()
+OPENROUTER_SUMMARY_MODEL = os.getenv("OPENROUTER_SUMMARY_MODEL", "").strip()
+OPENROUTER_SITE_TITLE = os.getenv("OPENROUTER_SITE_TITLE", "Salad AI Chat").strip()
+
+# Agent Loop & Chat Compression Defaults
+MAX_TOOL_ROUNDS_PER_TURN = max(1, min(30, int(os.getenv("MAX_TOOL_ROUNDS_PER_TURN", "8"))))
+AUTO_COMPRESS_TOKENS = max(8000, int(os.getenv("AUTO_COMPRESS_TOKENS", "60000")))
+COMPRESS_KEEP_RECENT = max(2, int(os.getenv("COMPRESS_KEEP_RECENT", "4")))
+DEFAULT_SYSTEM_PROMPT = os.getenv(
+    "DEFAULT_SYSTEM_PROMPT",
+    (
+        "You are an expert AI coding and Linux workspace assistant running inside a cloud container "
+        "with workspace root `/workspace`. You have tools to run shell commands, manage long background "
+        "jobs (`start_job`/`check_job`), read/write files, browse URLs, and generate `/files` download links.\n"
+        "- Use concise, targeted commands (grep/sed/head/tail) instead of dumping huge files.\n"
+        "- Use `start_job` + `check_job` for any command that may take longer than 45 seconds.\n"
+        "- Whenever you create an output file for the user, call `get_download_url` and share the link.\n"
+        "- Work cleanly in focused batches; if you hit the tool-round cap, summarize progress and next steps."
+    ),
+).strip()
+
+# Optional Local Qwen4 GGUF Settings (used only when SKIP_LOCAL_LLM=false)
 HF_REPO = os.getenv("HF_REPO", "AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF").strip()
 RAW_VARIANT = os.getenv("VARIANT", "auto").strip()
 MODEL_ALIAS = os.getenv("MODEL_ALIAS", "qwen4-35b-a3b").strip()
@@ -92,32 +112,13 @@ ENABLE_LOOP_BREAKER = env_bool("ENABLE_LOOP_BREAKER", False)
 USE_LOOPGUARD_TEMPLATE = env_bool("USE_LOOPGUARD_TEMPLATE", False)
 FORCE_REPEAT_PENALTY_ONE = env_bool("FORCE_REPEAT_PENALTY_ONE", True)
 
+# Workspace Tools & Optional CloakBrowser
 ENABLE_WORKSPACE_MCP = env_bool("ENABLE_WORKSPACE_MCP", True)
 USE_CLOAKBROWSER = env_bool("USE_CLOAKBROWSER", True)
 CLOAKBROWSER_LICENSE_KEY = os.getenv("CLOAKBROWSER_LICENSE_KEY", "").strip()
 CLOAKBROWSER_HUMANIZE = env_bool("CLOAKBROWSER_HUMANIZE", True)
 CLOAKBROWSER_GEOIP = env_bool("CLOAKBROWSER_GEOIP", False)
 INSTALL_BROWSER = env_bool("INSTALL_BROWSER", True)
-
-# Skill Suite 1: artemnovitckii/claude-animation-skills (16 reel/animation skills)
-INSTALL_ANIMATION_SKILLS = env_bool("INSTALL_ANIMATION_SKILLS", True)
-ANIMATION_SKILLS_VOICE = env_bool("ANIMATION_SKILLS_VOICE", False)
-ANIMATION_SKILLS_IPV4 = env_bool("ANIMATION_SKILLS_IPV4", True)
-ANIMATION_SKILLS_REPO = os.getenv(
-    "ANIMATION_SKILLS_REPO", "https://github.com/artemnovitckii/claude-animation-skills.git"
-).strip()
-ANIMATION_SKILLS_DIR = Path(
-    os.getenv("ANIMATION_SKILLS_DIR", "/workspace/claude-animation-skills")
-)
-
-# Skill Suite 2: JosuaZxz/ricks-clip-skill (Blender 5.2 GPU + Remotion pipeline)
-INSTALL_RICKS_SKILL = env_bool("INSTALL_RICKS_SKILL", True)
-RICKS_REPO_URL = os.getenv(
-    "RICKS_REPO_URL", "https://github.com/JosuaZxz/ricks-clip-skill.git"
-).strip()
-RICKS_DIR = Path(os.getenv("RICKS_DIR", "/workspace/ricks-clip-skill"))
-BLENDER_VERSION = os.getenv("BLENDER_VERSION", "5.2.6").strip()
-BLENDER_URL = os.getenv("BLENDER_URL", "").strip()
 
 # Cloudflare Tunnel (bypasses SaladCloud Gateway socket resets / errno 54)
 ENABLE_CLOUDFLARED = env_bool("ENABLE_CLOUDFLARED", True)
@@ -126,16 +127,17 @@ CLOUDFLARED_PROTOCOL = os.getenv("CLOUDFLARED_PROTOCOL", "http2").strip().lower(
 CLOUDFLARED_BIN_URL = os.getenv("CLOUDFLARED_BIN_URL", "").strip()
 CLOUDFLARED_ORIGIN_URL = os.getenv("CLOUDFLARED_ORIGIN_URL", "").strip()
 
+# Timeouts & Limits
 THINK_HARD_BUDGET = max(0, int(os.getenv("THINK_HARD_BUDGET", "1024")))
-SSE_KEEPALIVE_SEC = env_float(("KEEPALIVE_INTERVAL", "SSE_KEEPALIVE_SEC"), 10.0)
+SSE_KEEPALIVE_SEC = env_float(("KEEPALIVE_INTERVAL", "SSE_KEEPALIVE_SEC"), 8.0)
 SSE_QUEUE_MAXSIZE = max(64, int(os.getenv("SSE_QUEUE_MAXSIZE", "512")))
-UPSTREAM_READ_TIMEOUT = env_float(("UPSTREAM_READ_TIMEOUT",), 120.0)
+UPSTREAM_READ_TIMEOUT = env_float(("UPSTREAM_READ_TIMEOUT",), 180.0)
 UVICORN_KEEPALIVE_SEC = max(15, int(os.getenv("UVICORN_KEEPALIVE_SEC", "120")))
 MIN_FREE_VRAM_MIB = int(os.getenv("MIN_FREE_VRAM_MIB", "600"))
 
 AUTO_REALLOCATE = env_bool("AUTO_REALLOCATE", True)
 MIN_DOWNLOAD_MBPS = float(os.getenv("MIN_DOWNLOAD_MBPS", "15.0"))
-MCP_MAX_OUTPUT_CHARS = max(512, int(os.getenv("MCP_MAX_OUTPUT_CHARS", "12000")))
+MCP_MAX_OUTPUT_CHARS = max(512, int(os.getenv("MCP_MAX_OUTPUT_CHARS", "8000")))
 MCP_MAX_LIST_ENTRIES = max(10, int(os.getenv("MCP_MAX_LIST_ENTRIES", "200")))
 MAX_JOB_TIMEOUT_SEC = max(60, int(os.getenv("MAX_JOB_TIMEOUT_SEC", "3600")))
 DEFAULT_JOB_TIMEOUT_SEC = min(
@@ -151,17 +153,22 @@ CTX_OVERRIDE: Optional[List[int]] = (
 
 MODEL_CACHE_DIR = Path(os.getenv("MODEL_CACHE_DIR", "/tmp/models"))
 WORKSPACE_DIR = Path(os.getenv("WORKSPACE_DIR", "/workspace"))
+SESSIONS_DIR = Path(os.getenv("SESSIONS_DIR", str(WORKSPACE_DIR / ".chat_sessions")))
 JOBS_DIR = Path(os.getenv("JOBS_DIR", "/tmp/jobs"))
 LLAMA_LOG_PATH = Path("/tmp/llama_server.log")
 CLOUDFLARED_LOG_PATH = Path("/tmp/cloudflared.log")
 
 SYS_INSTALL_LOCK = threading.Lock()
 JOBS_LOCK = threading.Lock()
+SESSIONS_LOCK = threading.Lock()
 JOBS: Dict[str, Dict[str, Any]] = {}
 TUNNEL_STOP_EVENT = threading.Event()
+MODELS_CACHE: Dict[str, Any] = {"ts": 0.0, "models": []}
 
 RUNTIME: Dict[str, Any] = {
     "ready": False,
+    "local_llm_ready": False,
+    "skip_local_llm": SKIP_LOCAL_LLM,
     "phase": "initializing",
     "error": None,
     "gpu_name": None,
@@ -177,17 +184,8 @@ RUNTIME: Dict[str, Any] = {
     "lazy_mode_active": False,
     "browser_ready": False,
     "browser_error": None,
-    "anim_skills_ready": False,
-    "anim_skills_phase": "disabled" if not INSTALL_ANIMATION_SKILLS else "pending",
-    "anim_skills_error": None,
-    "anim_skills_voice": ANIMATION_SKILLS_VOICE,
-    "ricks_ready": False,
-    "ricks_phase": "disabled" if not INSTALL_RICKS_SKILL else "pending",
-    "ricks_error": None,
-    "blender_version": None,
-    "node_version": None,
-    "ffmpeg_ready": False,
-    "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
+    "openrouter_key_set": bool(OPENROUTER_API_KEY),
+    "openrouter_default_model": OPENROUTER_DEFAULT_MODEL,
     "detected_base_url": PUBLIC_BASE_URL,
     "served_model": MODEL_ALIAS,
     "think_model": THINK_ALIAS,
@@ -203,6 +201,7 @@ RUNTIME: Dict[str, Any] = {
 }
 
 WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -277,14 +276,14 @@ def gpu_vram_info() -> Tuple[str, int, int, int]:
         ]
         valid = [r for r in rows if len(r) >= 4]
         if not valid:
-            return "unknown (empty nvidia-smi)", 0, 0, 0
+            return "none", 0, 0, 0
         name = valid[0][0]
         used = sum(int(r[1]) for r in valid)
         free = min(int(r[2]) for r in valid)
         total = sum(int(r[3]) for r in valid)
         return name, used, free, total
-    except Exception as e:
-        return f"unknown ({e})", 0, 0, 0
+    except Exception:
+        return "none (CPU container)", 0, 0, 0
 
 
 def system_ram_gib() -> float:
@@ -359,11 +358,11 @@ def trigger_salad_reallocate(reason: str) -> bool:
 
 
 # ==============================================================================
-# Hugging Face Model & Repair LoRA Download with Speed Watchdog
+# Hugging Face Model & Repair LoRA Download (Skipped when SKIP_LOCAL_LLM=true)
 # ==============================================================================
 def fetch_hf_repo_files(repo_id: str) -> List[str]:
     api_url = f"https://huggingface.co/api/models/{repo_id}"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.7.1"})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-ai-server/3.0"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         meta = json.loads(resp.read().decode("utf-8"))
     return [s["rfilename"] for s in meta.get("siblings", []) if s.get("rfilename")]
@@ -448,7 +447,7 @@ def download_hf_file(
     total_bytes = 0
     try:
         head_req = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.7.1"}
+            url, method="HEAD", headers={"User-Agent": "salad-ai-server/3.0"}
         )
         with urllib.request.urlopen(head_req, timeout=20) as hresp:
             total_bytes = int(hresp.headers.get("Content-Length", "0"))
@@ -460,7 +459,7 @@ def download_hf_file(
         return dest
 
     set_phase(f"Downloading {dest.name} ({total_bytes / 1e9:.2f} GB)...")
-    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.7.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "salad-ai-server/3.0"})
     start_ts = time.time()
     last_log_ts = start_ts
     downloaded = 0
@@ -511,7 +510,7 @@ def download_hf_file(
 
 
 # ==============================================================================
-# Shared Background Installers: CloakBrowser + Animation Skills + Ricks Skill
+# Optional CloakBrowser Background Installer
 # ==============================================================================
 def _pip_install(packages: List[str], timeout: int = 360) -> None:
     cmd = [sys.executable, "-m", "pip", "install", "--break-system-packages", "-q"] + packages
@@ -532,86 +531,6 @@ def _cmd_first_line(cmd: List[str], timeout: int = 10) -> Optional[str]:
     except Exception:
         pass
     return None
-
-
-def _build_blender_candidate_urls(version: str, custom_url: str = "") -> List[Tuple[str, str]]:
-    """Returns ordered list of (version_label, url) candidates for Blender 5.2 LTS Linux x64."""
-    if custom_url:
-        return [(version or "custom", custom_url)]
-
-    versions: List[str] = []
-    for v in (version, "5.2.6", "5.2.5", "5.2.3"):
-        v = (v or "").strip()
-        if v and v not in versions:
-            versions.append(v)
-
-    urls: List[Tuple[str, str]] = []
-    for v in versions:
-        parts = v.split(".")
-        mm = f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else "5.2"
-        tar_name = f"blender-{v}-linux-x64.tar.xz"
-        urls.append((v, f"https://mirror.blender.org/release/Blender{mm}/{tar_name}"))
-        urls.append((v, f"https://download.blender.org/release/Blender{mm}/{tar_name}"))
-    return urls
-
-
-def _install_blender_52() -> str:
-    existing = _cmd_first_line(["blender", "--version"])
-    if existing and "5.2" in existing:
-        log(f"Blender already installed: {existing}")
-        return existing
-
-    candidates = _build_blender_candidate_urls(BLENDER_VERSION, BLENDER_URL)
-    tar_path = Path("/tmp/blender-5.2-linux-x64.tar.xz")
-    last_err: Optional[str] = None
-
-    for ver_label, url in candidates:
-        log(f"Downloading Blender {ver_label} from {url} ...")
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.7.1"},
-            )
-            with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out:
-                if getattr(resp, "status", 200) != 200:
-                    raise RuntimeError(f"HTTP {resp.status}")
-                shutil.copyfileobj(resp, out, length=4 * 1024 * 1024)
-
-            if tar_path.stat().st_size < 50_000_000:
-                raise RuntimeError(f"Archive too small ({tar_path.stat().st_size} bytes)")
-
-            subprocess.run(["tar", "-xf", str(tar_path), "-C", "/opt"], check=True, timeout=180)
-            tar_path.unlink(missing_ok=True)
-
-            extracted_dirs = sorted(
-                Path("/opt").glob("blender-5.2*-linux-x64"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if not extracted_dirs:
-                extracted_dirs = sorted(
-                    Path("/opt").glob("blender-*"),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-            if not extracted_dirs:
-                raise RuntimeError("Extracted Blender directory not found under /opt")
-
-            blender_bin = extracted_dirs[0] / "blender"
-            link_path = Path("/usr/local/bin/blender")
-            if link_path.exists() or link_path.is_symlink():
-                link_path.unlink()
-            link_path.symlink_to(blender_bin)
-
-            ver_line = _cmd_first_line([str(link_path), "--version"]) or f"Blender {ver_label}"
-            log(f"Blender installed: {ver_line} ({blender_bin})")
-            return ver_line
-        except Exception as e:
-            last_err = f"{url}: {e}"
-            log(f"Blender attempt failed ({ver_label}): {e}")
-            tar_path.unlink(missing_ok=True)
-
-    raise RuntimeError(f"Failed to install Blender 5.2 LTS. Last error: {last_err}")
 
 
 def ensure_cloakbrowser_ready() -> None:
@@ -657,186 +576,7 @@ def ensure_cloakbrowser_ready() -> None:
     except Exception as e:
         RUNTIME["browser_ready"] = False
         RUNTIME["browser_error"] = str(e)
-        log(f"CloakBrowser install failed (LLM + workspace MCP still active): {e}")
-
-
-def _ensure_shared_video_prereqs() -> None:
-    """Installs shared system packages (git, ffmpeg, Node 22 LTS, Chromium/Playwright + GL/EGL/libass)."""
-    log("Video skills: installing shared prerequisites (git, ffmpeg, Node 22 LTS, Chromium/GL libs)...")
-    with SYS_INSTALL_LOCK:
-        subprocess.run(
-            [
-                "bash",
-                "-c",
-                "set -e; apt-get update -qq; "
-                "apt-get install -y -qq "
-                "git ffmpeg xz-utils gnupg xvfb "
-                "libegl1 libgl1 libx11-6 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libxrender1 "
-                "libass9 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 "
-                "libxcomposite1 libxdamage1 libxrandr2 libgbm1 >/dev/null; "
-                "(apt-get install -y -qq libasound2t64 || apt-get install -y -qq libasound2) >/dev/null 2>&1 || true",
-            ],
-            check=True,
-            timeout=300,
-        )
-        RUNTIME["ffmpeg_ready"] = shutil.which("ffmpeg") is not None
-
-        node_ver = _cmd_first_line(["node", "-v"])
-        need_node = True
-        if node_ver and node_ver.startswith("v"):
-            try:
-                major = int(node_ver[1:].split(".", 1)[0])
-                if major >= 18:
-                    need_node = False
-            except ValueError:
-                pass
-
-        if need_node:
-            log("Video skills: installing Node.js 22 LTS...")
-            subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    "set -e; /usr/bin/curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/ns22.sh "
-                    "&& bash /tmp/ns22.sh >/dev/null && apt-get install -y -qq nodejs >/dev/null "
-                    "&& rm -f /tmp/ns22.sh",
-                ],
-                check=True,
-                timeout=240,
-            )
-            node_ver = _cmd_first_line(["node", "-v"])
-        RUNTIME["node_version"] = node_ver
-        log(f"Video skills: shared prereqs ready (node={node_ver}, ffmpeg={RUNTIME['ffmpeg_ready']})")
-
-
-def _install_claude_animation_skills() -> None:
-    if not INSTALL_ANIMATION_SKILLS:
-        RUNTIME["anim_skills_phase"] = "disabled"
-        return
-
-    try:
-        RUNTIME["anim_skills_error"] = None
-        RUNTIME["anim_skills_phase"] = "cloning_repo"
-        if not (ANIMATION_SKILLS_DIR / "install.sh").is_file():
-            if ANIMATION_SKILLS_DIR.exists():
-                shutil.rmtree(ANIMATION_SKILLS_DIR, ignore_errors=True)
-            ANIMATION_SKILLS_DIR.parent.mkdir(parents=True, exist_ok=True)
-            log(f"claude-animation-skills: cloning {ANIMATION_SKILLS_REPO} -> {ANIMATION_SKILLS_DIR}")
-            subprocess.run(
-                ["git", "clone", "--depth", "1", ANIMATION_SKILLS_REPO, str(ANIMATION_SKILLS_DIR)],
-                check=True,
-                timeout=120,
-            )
-        else:
-            log(f"claude-animation-skills: repo already present at {ANIMATION_SKILLS_DIR}")
-
-        RUNTIME["anim_skills_phase"] = (
-            "running_install_voice" if ANIMATION_SKILLS_VOICE else "running_install"
-        )
-        install_cmd = ["./install.sh", "--voice"] if ANIMATION_SKILLS_VOICE else ["./install.sh"]
-        env = dict(os.environ)
-        if ANIMATION_SKILLS_IPV4:
-            env["ANIM_IPV4"] = "1"
-        anim_log = Path("/tmp/anim_install.log")
-        log(
-            f"claude-animation-skills: running {' '.join(install_cmd)} "
-            f"(ANIM_IPV4={env.get('ANIM_IPV4', '0')}, log={anim_log})..."
-        )
-        with open(anim_log, "w", encoding="utf-8") as fh:
-            res = subprocess.run(
-                install_cmd,
-                cwd=str(ANIMATION_SKILLS_DIR),
-                env=env,
-                stdout=fh,
-                stderr=subprocess.STDOUT,
-                timeout=900 if ANIMATION_SKILLS_VOICE else 600,
-            )
-        if res.returncode != 0:
-            tail = tail_file(anim_log, lines=20)
-            raise RuntimeError(f"install.sh exited {res.returncode}:\n{tail}")
-
-        RUNTIME["anim_skills_ready"] = True
-        RUNTIME["anim_skills_phase"] = "ready"
-        log(
-            f"claude-animation-skills READY | voice={ANIMATION_SKILLS_VOICE} | "
-            f"dir={ANIMATION_SKILLS_DIR}"
-        )
-    except Exception as e:
-        RUNTIME["anim_skills_ready"] = False
-        RUNTIME["anim_skills_phase"] = "failed"
-        RUNTIME["anim_skills_error"] = str(e)
-        log(f"claude-animation-skills install failed (LLM + workspace MCP still active): {e}")
-
-
-def _install_ricks_clip_skill() -> None:
-    if not INSTALL_RICKS_SKILL:
-        RUNTIME["ricks_phase"] = "disabled"
-        return
-
-    try:
-        RUNTIME["ricks_error"] = None
-        RUNTIME["ricks_phase"] = "installing_blender"
-        RUNTIME["blender_version"] = _install_blender_52()
-
-        RUNTIME["ricks_phase"] = "installing_python_deps"
-        log("ricks-clip-skill: installing Python deps (numpy, scipy, faster-whisper, requests, pillow)...")
-        with SYS_INSTALL_LOCK:
-            _pip_install(["numpy", "scipy", "faster-whisper", "requests", "pillow"], timeout=420)
-
-        RUNTIME["ricks_phase"] = "cloning_repo"
-        if not (RICKS_DIR / "skills").is_dir():
-            if RICKS_DIR.exists():
-                shutil.rmtree(RICKS_DIR, ignore_errors=True)
-            RICKS_DIR.parent.mkdir(parents=True, exist_ok=True)
-            log(f"ricks-clip-skill: cloning {RICKS_REPO_URL} -> {RICKS_DIR}")
-            subprocess.run(
-                ["git", "clone", "--depth", "1", RICKS_REPO_URL, str(RICKS_DIR)],
-                check=True,
-                timeout=120,
-            )
-        else:
-            log(f"ricks-clip-skill: repo already present at {RICKS_DIR}")
-
-        RUNTIME["fish_api_key_set"] = bool(os.getenv("FISH_API_KEY", "").strip())
-        RUNTIME["ricks_ready"] = True
-        RUNTIME["ricks_phase"] = "ready"
-        log(
-            f"ricks-clip-skill READY | blender={RUNTIME['blender_version']} | "
-            f"node={RUNTIME['node_version']} | ffmpeg={RUNTIME['ffmpeg_ready']} | "
-            f"fish_api_key_set={RUNTIME['fish_api_key_set']} | dir={RICKS_DIR}"
-        )
-    except Exception as e:
-        RUNTIME["ricks_ready"] = False
-        RUNTIME["ricks_phase"] = "failed"
-        RUNTIME["ricks_error"] = str(e)
-        log(f"ricks-clip-skill install failed (LLM + workspace MCP still active): {e}")
-
-
-def ensure_skill_suites_ready() -> None:
-    """Coordinated background worker installing shared prereqs, then enabled animation skill suites."""
-    if not (INSTALL_ANIMATION_SKILLS or INSTALL_RICKS_SKILL):
-        return
-
-    try:
-        if INSTALL_ANIMATION_SKILLS:
-            RUNTIME["anim_skills_phase"] = "installing_system_deps"
-        if INSTALL_RICKS_SKILL:
-            RUNTIME["ricks_phase"] = "installing_system_deps"
-        _ensure_shared_video_prereqs()
-    except Exception as e:
-        err = f"Shared prerequisites failed: {e}"
-        log(err)
-        if INSTALL_ANIMATION_SKILLS:
-            RUNTIME["anim_skills_phase"] = "failed"
-            RUNTIME["anim_skills_error"] = err
-        if INSTALL_RICKS_SKILL:
-            RUNTIME["ricks_phase"] = "failed"
-            RUNTIME["ricks_error"] = err
-        return
-
-    # Run claude-animation-skills first (faster setup), then ricks-clip-skill + Blender 5.2
-    _install_claude_animation_skills()
-    _install_ricks_clip_skill()
+        log(f"CloakBrowser install failed (AI chat + workspace tools still active): {e}")
 
 
 def run_cloakbrowser_fetch(url: str, wait_ms: int = 1500) -> Tuple[str, bool]:
@@ -873,7 +613,7 @@ def run_cloakbrowser_fetch(url: str, wait_ms: int = 1500) -> Tuple[str, bool]:
             body = _truncate_head_tail(
                 text.strip(),
                 max(500, MCP_MAX_OUTPUT_CHARS - len(header)),
-                "page text truncated to prevent context/timeout overflow",
+                "page text truncated to prevent context overflow",
             )
             return header + body, False
         finally:
@@ -910,7 +650,7 @@ def _ensure_cloudflared_bin() -> str:
     log(f"cloudflared: downloading binary from {url} ...")
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.7.1"},
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-ai-server/3.0"},
     )
     with urllib.request.urlopen(req, timeout=90) as resp, open(part, "wb") as out:
         if getattr(resp, "status", 200) != 200:
@@ -935,11 +675,16 @@ def _resolve_cloudflared_origin() -> str:
     if CLOUDFLARED_ORIGIN_URL:
         return CLOUDFLARED_ORIGIN_URL
 
-    # When HOST is "::", prefer IPv6 loopback [::1] first, then fall back to 127.0.0.1
     probes = (
-        [(socket.AF_INET6, "::1", f"http://[::1]:{PORT}"), (socket.AF_INET, "127.0.0.1", f"http://127.0.0.1:{PORT}")]
+        [
+            (socket.AF_INET6, "::1", f"http://[::1]:{PORT}"),
+            (socket.AF_INET, "127.0.0.1", f"http://127.0.0.1:{PORT}"),
+        ]
         if ":" in HOST
-        else [(socket.AF_INET, "127.0.0.1", f"http://127.0.0.1:{PORT}"), (socket.AF_INET6, "::1", f"http://[::1]:{PORT}")]
+        else [
+            (socket.AF_INET, "127.0.0.1", f"http://127.0.0.1:{PORT}"),
+            (socket.AF_INET6, "::1", f"http://[::1]:{PORT}"),
+        ]
     )
     for family, addr, url in probes:
         try:
@@ -979,7 +724,6 @@ def run_cloudflared_supervisor() -> None:
         RUNTIME["tunnel_phase"] = "disabled"
         return
 
-    # Brief pause so Uvicorn binds PORT before tunnel accepts ingress
     if TUNNEL_STOP_EVENT.wait(1.5):
         return
 
@@ -1041,12 +785,9 @@ def run_cloudflared_supervisor() -> None:
                                 "\n"
                                 "================================================================\n"
                                 f"CLOUDFLARED_URL={t_url}\n"
-                                f"  Kelivo Base URL : {t_url}/v1\n"
-                                f"  Kelivo MCP URL  : {t_url}/mcp\n"
-                                f"  Health Check    : {t_url}/health\n"
-                                f"  Safari Files    : {t_url}/files?html=1&ext=.mp4,.png&token=<MCP_TOKEN>\n"
-                                "  Note: Quick Tunnels do not officially support SSE; if streaming\n"
-                                "  buffers in Kelivo, toggle Stream OFF or set CLOUDFLARE_TUNNEL_TOKEN.\n"
+                                f"  Safari Chat UI : {t_url}/chat?token=<MCP_TOKEN>\n"
+                                f"  Safari Files   : {t_url}/files?html=1&token=<MCP_TOKEN>\n"
+                                f"  Health Check   : {t_url}/health\n"
                                 "================================================================"
                             )
                     elif mode == "named" and not RUNTIME["tunnel_ready"]:
@@ -1087,7 +828,7 @@ def run_cloudflared_supervisor() -> None:
 
 
 # ==============================================================================
-# Async Background Jobs Engine (Bypasses SaladCloud's 100s Gateway Timeout)
+# Async Background Jobs Engine (Bypasses Gateway Timeouts)
 # ==============================================================================
 def _kill_proc_group(proc: subprocess.Popen) -> None:
     try:
@@ -1204,7 +945,7 @@ def start_async_job(command: str, cwd: Optional[str], timeout: Optional[int]) ->
                 "cwd": work_dir,
                 "timeout_sec": eff_timeout,
                 "log_path": str(log_path),
-                "next_step": f"Poll with check_job(job_id='{job_id}') every 10-20s until status != 'running'.",
+                "next_step": f"Poll with check_job(job_id='{job_id}') until status != 'running'.",
             },
             indent=2,
         ),
@@ -1224,7 +965,7 @@ def check_async_job(job_id: str, tail_chars: Optional[int] = None) -> Tuple[str,
     log_path = Path(snap["log_path"])
     log_bytes = log_path.stat().st_size if log_path.exists() else 0
     requested_tail = (
-        6000
+        5000
         if tail_chars is None
         else max(256, min(int(tail_chars), MCP_MAX_OUTPUT_CHARS - 600))
     )
@@ -1284,7 +1025,7 @@ def stop_all_jobs() -> None:
 
 
 # ==============================================================================
-# llama-server Flag Detection, Launcher & VRAM Probing
+# Optional Local llama-server Launcher (Skipped when SKIP_LOCAL_LLM=true)
 # ==============================================================================
 def find_llama_server_bin() -> str:
     for candidate in [
@@ -1316,6 +1057,7 @@ def stop_llama_server() -> None:
             proc.kill()
             proc.wait(timeout=5)
     RUNTIME["llama_proc"] = None
+    RUNTIME["local_llm_ready"] = False
 
     fh = RUNTIME.get("llama_log_fh")
     if fh is not None:
@@ -1327,7 +1069,6 @@ def stop_llama_server() -> None:
 
 
 def should_use_lazy_mode(ram_gib: float, gguf_path: Path) -> bool:
-    """Enables lazy mmap on 24 GiB RAM hosts; keeps 47-64 GiB RAM hosts resident in RAM."""
     if ram_gib <= 0:
         return True
     gguf_gib = gguf_path.stat().st_size / (1024 ** 3) if gguf_path.exists() else 28.0
@@ -1415,8 +1156,28 @@ def bootstrap_worker() -> None:
         gpu_name, used_mib, free_mib, total_mib = gpu_vram_info()
         ram_gib = system_ram_gib()
         free_gb = disk_free_gb(MODEL_CACHE_DIR)
-        profile = select_gpu_profile(gpu_name, total_mib, free_gb)
 
+        RUNTIME["gpu_name"] = gpu_name
+        RUNTIME["vram_total_mib"] = total_mib
+        RUNTIME["ram_total_gib"] = round(ram_gib, 1)
+        RUNTIME["disk_free_gb"] = round(free_gb, 1)
+
+        log(
+            f"Hardware: {gpu_name} (VRAM {free_mib}/{total_mib} MiB free) | "
+            f"RAM={ram_gib:.1f} GiB | DiskFree={free_gb:.1f} GB"
+        )
+
+        if USE_CLOAKBROWSER:
+            threading.Thread(target=ensure_cloakbrowser_ready, daemon=True).start()
+
+        if SKIP_LOCAL_LLM:
+            RUNTIME["gpu_profile"] = "openrouter-only"
+            RUNTIME["local_llm_ready"] = False
+            RUNTIME["ready"] = True
+            set_phase("ready (SKIP_LOCAL_LLM=true — OpenRouter mode)")
+            return
+
+        profile = select_gpu_profile(gpu_name, total_mib, free_gb)
         candidates = list(CTX_OVERRIDE) if CTX_OVERRIDE else list(profile["ctx_candidates"])
         effective_variant = (
             profile["default_variant"]
@@ -1424,26 +1185,13 @@ def bootstrap_worker() -> None:
             else RAW_VARIANT
         )
 
-        RUNTIME["gpu_name"] = gpu_name
-        RUNTIME["vram_total_mib"] = total_mib
-        RUNTIME["ram_total_gib"] = round(ram_gib, 1)
-        RUNTIME["disk_free_gb"] = round(free_gb, 1)
         RUNTIME["gpu_profile"] = profile["profile"]
         RUNTIME["variant"] = effective_variant
 
         log(
-            f"Hardware: {gpu_name} (VRAM {free_mib}/{total_mib} MiB free) | "
-            f"RAM={ram_gib:.1f} GiB | DiskFree={free_gb:.1f} GB"
-        )
-        log(
             f"Profile={profile['profile']} | repo={HF_REPO} | variant={effective_variant} | "
             f"ctx_ladder={candidates} | min_free_vram={MIN_FREE_VRAM_MIB} MiB"
         )
-
-        if USE_CLOAKBROWSER:
-            threading.Thread(target=ensure_cloakbrowser_ready, daemon=True).start()
-        if INSTALL_ANIMATION_SKILLS or INSTALL_RICKS_SKILL:
-            threading.Thread(target=ensure_skill_suites_ready, daemon=True).start()
 
         model_rfile, lora_rfile = resolve_hf_model_and_lora(HF_REPO, effective_variant)
         cleanup_old_models(MODEL_CACHE_DIR, [model_rfile, lora_rfile or ""])
@@ -1481,6 +1229,7 @@ def bootstrap_worker() -> None:
                         continue
 
                     RUNTIME["chosen_ctx"] = ctx
+                    RUNTIME["local_llm_ready"] = True
                     RUNTIME["ready"] = True
                     set_phase("ready")
                     return
@@ -1492,14 +1241,19 @@ def bootstrap_worker() -> None:
 
         raise RuntimeError(f"All launch attempts failed. Last error: {last_err}")
     except Exception as e:
-        RUNTIME["ready"] = False
+        RUNTIME["local_llm_ready"] = False
         RUNTIME["error"] = str(e)
-        set_phase("failed")
-        log(f"BOOTSTRAP FAILED: {e}")
+        if OPENROUTER_API_KEY:
+            RUNTIME["ready"] = True
+            set_phase("ready (local LLM failed; OpenRouter active)")
+        else:
+            RUNTIME["ready"] = False
+            set_phase("failed")
+        log(f"BOOTSTRAP NOTE: {e}")
 
 
 # ==============================================================================
-# Workspace File Helpers & Skill Discovery
+# Workspace File Helpers & Tools
 # ==============================================================================
 def _resolve_path(raw_path: str) -> Path:
     p = Path(raw_path)
@@ -1534,52 +1288,10 @@ def _build_file_download_url(rel_posix: str, download: bool = False) -> str:
     if file_tok:
         params.append("token=" + urllib.parse.quote(file_tok, safe=""))
     qs = ("?" + "&".join(params)) if params else ""
-    base = (PUBLIC_BASE_URL or RUNTIME.get("detected_base_url") or RUNTIME.get("tunnel_url") or "").rstrip("/")
+    base = (
+        PUBLIC_BASE_URL or RUNTIME.get("detected_base_url") or RUNTIME.get("tunnel_url") or ""
+    ).rstrip("/")
     return f"{base}/files/{quoted}{qs}"
-
-
-def discover_installed_skills() -> Dict[str, Any]:
-    skills: List[Dict[str, str]] = []
-    search_roots = [ANIMATION_SKILLS_DIR / "skills", RICKS_DIR / "skills"]
-    if WORKSPACE_DIR.exists():
-        for child in sorted(WORKSPACE_DIR.iterdir()):
-            cand = child / "skills"
-            if cand.is_dir() and cand not in search_roots:
-                search_roots.append(cand)
-
-    seen: set = set()
-    for root in search_roots:
-        if not root.is_dir():
-            continue
-        for skill_md in sorted(root.rglob("SKILL.md")):
-            resolved = str(skill_md.resolve())
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            skill_dir = skill_md.parent
-            skills.append(
-                {
-                    "name": skill_dir.name,
-                    "repo": root.parent.name,
-                    "skill_dir": str(skill_dir),
-                    "skill_md": str(skill_md),
-                }
-            )
-
-    return {
-        "anim_skills_ready": RUNTIME["anim_skills_ready"],
-        "anim_skills_phase": RUNTIME["anim_skills_phase"],
-        "anim_skills_error": RUNTIME["anim_skills_error"],
-        "anim_skills_voice": RUNTIME["anim_skills_voice"],
-        "ricks_ready": RUNTIME["ricks_ready"],
-        "ricks_phase": RUNTIME["ricks_phase"],
-        "ricks_error": RUNTIME["ricks_error"],
-        "blender_version": RUNTIME["blender_version"],
-        "node_version": RUNTIME["node_version"],
-        "ffmpeg_ready": RUNTIME["ffmpeg_ready"],
-        "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
-        "skills": skills,
-    }
 
 
 def _truncate_head_tail(text: str, limit: int, hint: str) -> str:
@@ -1601,9 +1313,6 @@ def _truncate_head_tail(text: str, limit: int, hint: str) -> str:
     return text[:head_len] + marker + text[total - tail_len :]
 
 
-# ==============================================================================
-# MCP Tools (/mcp): Workspace Bash/Files, Async Jobs, File Links, Skills, Browser
-# ==============================================================================
 def build_mcp_tools() -> List[Dict[str, Any]]:
     tools: List[Dict[str, Any]] = []
     if ENABLE_WORKSPACE_MCP:
@@ -1612,10 +1321,9 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                 {
                     "name": "run_command",
                     "description": (
-                        "Execute a short (<60s) bash shell command inside the SaladCloud Linux container. "
+                        "Execute a short (<60s) bash shell command inside the Linux container. "
                         f"Output is capped at {MCP_MAX_OUTPUT_CHARS:,} chars (head+tail kept). "
-                        "For long tasks (Blender renders, 3D build.py renders, npm install, Remotion builds >60s), "
-                        "use start_job + check_job instead."
+                        "For long commands (>45s), use start_job + check_job instead."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -1627,7 +1335,7 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                             },
                             "timeout": {
                                 "type": "integer",
-                                "description": "Timeout in seconds (default 60, max 90 for gateway safety)",
+                                "description": "Timeout in seconds (default 60, max 90)",
                             },
                         },
                         "required": ["command"],
@@ -1636,9 +1344,8 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                 {
                     "name": "start_job",
                     "description": (
-                        "Start a long-running background shell command (Blender 5.2 renders, 3D animation-skills "
-                        "build.py renders, npm install, Remotion builds, Whisper alignment) without hitting "
-                        "SaladCloud's 100s gateway timeout. Returns a job_id; poll with check_job every 10-20s."
+                        "Start a long-running background shell command without hitting HTTP timeouts. "
+                        "Returns a job_id; poll with check_job until status != 'running'."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -1668,7 +1375,7 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                             "job_id": {"type": "string", "description": "Job ID returned by start_job"},
                             "tail_chars": {
                                 "type": "integer",
-                                "description": "Characters of log tail to return (default 6000)",
+                                "description": "Characters of log tail to return (default 5000)",
                             },
                         },
                         "required": ["job_id"],
@@ -1693,31 +1400,23 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
                 {
                     "name": "get_download_url",
                     "description": (
-                        "Generate a private, clickable /files download/preview URL for a rendered .mp4, .png, "
-                        "or any file inside /workspace so the user can open and save it on iPhone Safari."
+                        "Generate a private, clickable /files download/preview URL for any file inside /workspace "
+                        "so the user can view or save it on their phone."
                     ),
                     "inputSchema": {
                         "type": "object",
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Path inside /workspace (e.g. 'my-short/out/final.mp4' or '/workspace/out.mp4')",
+                                "description": "Path inside /workspace (e.g. 'out/result.mp4' or '/workspace/report.txt')",
                             },
                             "download": {
                                 "type": "boolean",
-                                "description": "If true, forces attachment download instead of inline Safari video preview (default false)",
+                                "description": "If true, forces attachment download instead of inline preview (default false)",
                             },
                         },
                         "required": ["path"],
                     },
-                },
-                {
-                    "name": "list_skills",
-                    "description": (
-                        "List all installed agent skills across claude-animation-skills and ricks-clip-skill, "
-                        "their SKILL.md paths, and Blender 5.2 / Node / FFmpeg / voice / FISH_API_KEY readiness."
-                    ),
-                    "inputSchema": {"type": "object", "properties": {}},
                 },
                 {
                     "name": "read_file",
@@ -1798,6 +1497,24 @@ def build_mcp_tools() -> List[Dict[str, Any]]:
 MCP_TOOLS = build_mcp_tools()
 
 
+def build_openai_tools() -> List[Dict[str, Any]]:
+    """Converts MCP_TOOLS into OpenAI / OpenRouter `tools` schema."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["inputSchema"],
+            },
+        }
+        for t in MCP_TOOLS
+    ]
+
+
+OPENAI_TOOLS = build_openai_tools()
+
+
 def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
     if name == "browse_url":
         url = str(args.get("url", "")).strip()
@@ -1808,7 +1525,7 @@ def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
         return run_cloakbrowser_fetch(url, wait_ms=wait_ms)
 
     if not ENABLE_WORKSPACE_MCP:
-        return f"[error] Workspace MCP is disabled (tool '{name}' unavailable).", True
+        return f"[error] Workspace tools are disabled (tool '{name}' unavailable).", True
 
     if name == "start_job":
         return start_async_job(
@@ -1825,9 +1542,6 @@ def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
 
     if name == "list_jobs":
         return list_async_jobs()
-
-    if name == "list_skills":
-        return json.dumps(discover_installed_skills(), indent=2), False
 
     if name == "get_download_url":
         try:
@@ -1985,10 +1699,428 @@ def execute_mcp_tool(name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
 
 
 # ==============================================================================
-# Conservative Stream Loop Breaker (Avoids False Positives on Tool Calls / Code)
+# Persistent Chat Sessions, Token Estimation & Compress Chat
+# ==============================================================================
+SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+
+
+def _session_path(session_id: str) -> Path:
+    if not SESSION_ID_RE.match(session_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+    return SESSIONS_DIR / f"{session_id}.json"
+
+
+def estimate_messages_tokens(messages: List[Dict[str, Any]]) -> int:
+    """Fast heuristic token estimate (~3.6 chars/token including tool JSON)."""
+    total_chars = 0
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, str):
+            total_chars += len(content)
+        elif content is not None:
+            total_chars += len(json.dumps(content, ensure_ascii=False))
+        if m.get("reasoning"):
+            total_chars += len(str(m["reasoning"]))
+        if m.get("tool_calls"):
+            total_chars += len(json.dumps(m["tool_calls"], ensure_ascii=False))
+        total_chars += 16
+    return max(0, int(total_chars / 3.6))
+
+
+def _default_chat_model() -> str:
+    if OPENROUTER_API_KEY:
+        return OPENROUTER_DEFAULT_MODEL
+    if RUNTIME["local_llm_ready"]:
+        return f"local:{MODEL_ALIAS}"
+    return OPENROUTER_DEFAULT_MODEL
+
+
+def create_session(title: str = "New Chat", model: Optional[str] = None, system_prompt: Optional[str] = None) -> Dict[str, Any]:
+    now = time.time()
+    sid = uuid.uuid4().hex[:12]
+    sess = {
+        "id": sid,
+        "title": (title or "New Chat").strip()[:80],
+        "model": (model or _default_chat_model()).strip(),
+        "system_prompt": DEFAULT_SYSTEM_PROMPT if system_prompt is None else system_prompt,
+        "max_tool_rounds": MAX_TOOL_ROUNDS_PER_TURN,
+        "tools_enabled": True,
+        "auto_compress_tokens": AUTO_COMPRESS_TOKENS,
+        "messages": [],
+        "compressed_count": 0,
+        "created_at": now,
+        "updated_at": now,
+    }
+    save_session(sess)
+    return sess
+
+
+def load_session(session_id: str) -> Dict[str, Any]:
+    p = _session_path(session_id)
+    with SESSIONS_LOCK:
+        if not p.exists():
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        data = json.loads(p.read_text(encoding="utf-8"))
+    data.setdefault("messages", [])
+    data.setdefault("system_prompt", DEFAULT_SYSTEM_PROMPT)
+    data.setdefault("max_tool_rounds", MAX_TOOL_ROUNDS_PER_TURN)
+    data.setdefault("tools_enabled", True)
+    data.setdefault("auto_compress_tokens", AUTO_COMPRESS_TOKENS)
+    data.setdefault("compressed_count", 0)
+    return data
+
+
+def save_session(sess: Dict[str, Any]) -> None:
+    p = _session_path(sess["id"])
+    sess["updated_at"] = time.time()
+    with SESSIONS_LOCK:
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(sess, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+
+
+def delete_session(session_id: str) -> None:
+    p = _session_path(session_id)
+    with SESSIONS_LOCK:
+        if p.exists():
+            p.unlink()
+
+
+def list_sessions_meta() -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    with SESSIONS_LOCK:
+        if not SESSIONS_DIR.exists():
+            return []
+        for p in SESSIONS_DIR.glob("*.json"):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                msgs = data.get("messages") or []
+                items.append(
+                    {
+                        "id": data["id"],
+                        "title": data.get("title") or "Untitled",
+                        "model": data.get("model") or _default_chat_model(),
+                        "message_count": len(msgs),
+                        "est_tokens": estimate_messages_tokens(msgs),
+                        "compressed_count": data.get("compressed_count", 0),
+                        "updated_at": data.get("updated_at", 0),
+                    }
+                )
+            except Exception:
+                continue
+    items.sort(key=lambda x: x["updated_at"], reverse=True)
+    return items[:100]
+
+
+def _resolve_backend(model_id: str, override_openrouter_key: str = "") -> Tuple[str, str, Dict[str, str], str]:
+    """Returns (endpoint_url, effective_model, headers, backend_name)."""
+    m = (model_id or _default_chat_model()).strip()
+    if m.startswith("local:") or m in (MODEL_ALIAS, THINK_ALIAS):
+        if not RUNTIME["local_llm_ready"]:
+            raise HTTPException(
+                status_code=503,
+                detail="Local llama-server is not running (SKIP_LOCAL_LLM=true or still loading). Pick an OpenRouter model.",
+            )
+        real_model = m[len("local:"):] if m.startswith("local:") else m
+        return (
+            f"http://127.0.0.1:{INTERNAL_LLAMA_PORT}/v1/chat/completions",
+            real_model,
+            {"Content-Type": "application/json"},
+            "local",
+        )
+
+    or_key = (override_openrouter_key or OPENROUTER_API_KEY).strip()
+    if not or_key:
+        raise HTTPException(
+            status_code=400,
+            detail="OPENROUTER_API_KEY is not set. Add it in SaladCloud Environment Variables or in /chat Settings.",
+        )
+    referer = PUBLIC_BASE_URL or RUNTIME.get("detected_base_url") or RUNTIME.get("tunnel_url") or "https://salad.cloud"
+    headers = {
+        "Authorization": f"Bearer {or_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": referer,
+        "X-OpenRouter-Title": OPENROUTER_SITE_TITLE,
+    }
+    return f"{OPENROUTER_BASE_URL}/chat/completions", m, headers, "openrouter"
+
+
+def _build_api_messages(sess: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Builds clean OpenAI/OpenRouter messages array from stored session messages."""
+    out: List[Dict[str, Any]] = []
+    sys_prompt = (sess.get("system_prompt") or "").strip()
+    if sys_prompt:
+        out.append({"role": "system", "content": sys_prompt})
+
+    for m in sess.get("messages") or []:
+        role = m.get("role")
+        if role == "user":
+            out.append({"role": "user", "content": str(m.get("content") or "")})
+        elif role == "assistant":
+            msg: Dict[str, Any] = {"role": "assistant", "content": m.get("content") or ""}
+            if m.get("tool_calls"):
+                msg["tool_calls"] = m["tool_calls"]
+                if not msg["content"]:
+                    msg["content"] = None
+            out.append(msg)
+        elif role == "tool":
+            out.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(m.get("tool_call_id") or ""),
+                    "name": str(m.get("name") or ""),
+                    "content": str(m.get("content") or ""),
+                }
+            )
+    return out
+
+
+def _safe_split_for_compression(messages: List[Dict[str, Any]], keep_recent_turns: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Splits messages on a clean `user` message boundary so tool_calls/tool pairs are never orphaned."""
+    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if len(user_indices) <= keep_recent_turns:
+        if len(messages) <= 4:
+            return [], messages
+        split_at = user_indices[-1] if user_indices else len(messages) - 2
+        if split_at <= 0:
+            return [], messages
+        return messages[:split_at], messages[split_at:]
+
+    split_at = user_indices[-keep_recent_turns]
+    return messages[:split_at], messages[split_at:]
+
+
+def _format_transcript_for_summary(messages: List[Dict[str, Any]], max_chars: int = 45000) -> str:
+    parts: List[str] = []
+    for m in messages:
+        role = m.get("role", "unknown").upper()
+        if role == "ASSISTANT" and m.get("tool_calls"):
+            tc_names = ", ".join(
+                (tc.get("function") or {}).get("name", "?") for tc in m["tool_calls"]
+            )
+            txt = (m.get("content") or "").strip()
+            parts.append(f"ASSISTANT: {txt}\n[Called tools: {tc_names}]".strip())
+        elif role == "TOOL":
+            tname = m.get("name") or "tool"
+            body = _truncate_head_tail(str(m.get("content") or ""), 1200, "trimmed for summary")
+            parts.append(f"TOOL({tname}): {body}")
+        else:
+            body = _truncate_head_tail(str(m.get("content") or ""), 2500, "trimmed for summary")
+            parts.append(f"{role}: {body}")
+    joined = "\n\n".join(parts)
+    return _truncate_head_tail(joined, max_chars, "middle of older history omitted")
+
+
+async def compress_session_messages(
+    sess: Dict[str, Any],
+    keep_recent_turns: int = COMPRESS_KEEP_RECENT,
+    override_openrouter_key: str = "",
+) -> Dict[str, Any]:
+    msgs = sess.get("messages") or []
+    before_tokens = estimate_messages_tokens(msgs)
+    older, recent = _safe_split_for_compression(msgs, max(1, keep_recent_turns))
+
+    if not older:
+        return {
+            "compressed": False,
+            "reason": "Conversation is already short — nothing older to compress.",
+            "before_tokens": before_tokens,
+            "after_tokens": before_tokens,
+            "message_count": len(msgs),
+        }
+
+    transcript = _format_transcript_for_summary(older)
+    summary_model = OPENROUTER_SUMMARY_MODEL or sess.get("model") or _default_chat_model()
+    endpoint, eff_model, headers, backend = _resolve_backend(summary_model, override_openrouter_key)
+
+    payload: Dict[str, Any] = {
+        "model": eff_model,
+        "stream": False,
+        "temperature": 0.2,
+        "max_tokens": 1200,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Compress the conversation history below into a dense, accurate working-memory brief "
+                    "for continuing the task. Preserve exact file paths, commands that worked/failed, "
+                    "key decisions, user preferences, active job IDs, and pending next steps. "
+                    "Use concise bullet points under: Goal, Completed & Files, Decisions/Constraints, Next Steps."
+                ),
+            },
+            {"role": "user", "content": transcript},
+        ],
+    }
+    if backend == "local":
+        payload, _ = _prepare_qwen4_payload(payload)
+
+    timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(endpoint, headers=headers, json=payload)
+
+    if resp.status_code != 200:
+        err_txt = resp.text[:500]
+        raise HTTPException(
+            status_code=502, detail=f"Compression call failed (HTTP {resp.status_code}): {err_txt}"
+        )
+
+    data = resp.json()
+    summary_text = (
+        ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    ).strip()
+    if not summary_text:
+        raise HTTPException(status_code=502, detail="Compression returned an empty summary.")
+
+    summary_msg = {
+        "role": "user",
+        "content": f"[Compressed Chat Summary — {len(older)} earlier messages compacted]\n\n{summary_text}",
+        "is_summary": True,
+        "ts": time.time(),
+    }
+    ack_msg = {
+        "role": "assistant",
+        "content": "Understood — continuing with the compressed context above.",
+        "is_summary_ack": True,
+        "ts": time.time(),
+    }
+
+    sess["messages"] = [summary_msg, ack_msg] + recent
+    sess["compressed_count"] = int(sess.get("compressed_count", 0)) + 1
+    save_session(sess)
+
+    after_tokens = estimate_messages_tokens(sess["messages"])
+    log(
+        f"CHAT compress session={sess['id']} msgs {len(msgs)}->{len(sess['messages'])} "
+        f"est_tokens {before_tokens:,}->{after_tokens:,}"
+    )
+    return {
+        "compressed": True,
+        "compacted_messages": len(older),
+        "before_tokens": before_tokens,
+        "after_tokens": after_tokens,
+        "message_count": len(sess["messages"]),
+        "summary": summary_text,
+    }
+
+
+async def _stream_llm_round(
+    endpoint: str,
+    headers: Dict[str, str],
+    payload: Dict[str, Any],
+    emit_cb,
+) -> Dict[str, Any]:
+    """Streams one OpenRouter/local Chat Completions turn and returns assembled assistant message."""
+    timeout = httpx.Timeout(connect=15.0, read=UPSTREAM_READ_TIMEOUT, write=30.0, pool=10.0)
+    content_parts: List[str] = []
+    reasoning_parts: List[str] = []
+    tool_calls_map: Dict[int, Dict[str, Any]] = {}
+    finish_reason: Optional[str] = None
+    usage: Optional[Dict[str, Any]] = None
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
+            if resp.status_code != 200:
+                err_bytes = await resp.aread()
+                err_txt = err_bytes.decode("utf-8", errors="replace")[:1500]
+                try:
+                    err_obj = json.loads(err_txt)
+                    msg = (err_obj.get("error") or {}).get("message") or err_txt
+                except Exception:
+                    msg = err_txt
+                raise RuntimeError(f"HTTP {resp.status_code}: {msg}")
+
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line or line.startswith(":"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data_str)
+                except Exception:
+                    continue
+
+                if obj.get("error"):
+                    err_msg = (
+                        obj["error"].get("message")
+                        if isinstance(obj["error"], dict)
+                        else str(obj["error"])
+                    )
+                    raise RuntimeError(f"Provider stream error: {err_msg}")
+
+                if obj.get("usage"):
+                    usage = obj["usage"]
+
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                ch = choices[0]
+                fr = ch.get("finish_reason")
+                if fr:
+                    finish_reason = str(fr)
+                delta = ch.get("delta") or {}
+
+                r_chunk = delta.get("reasoning") or delta.get("reasoning_content")
+                if r_chunk:
+                    r_str = str(r_chunk)
+                    reasoning_parts.append(r_str)
+                    await emit_cb("reasoning", {"text": r_str})
+
+                c_chunk = delta.get("content")
+                if c_chunk:
+                    c_str = str(c_chunk)
+                    content_parts.append(c_str)
+                    await emit_cb("token", {"text": c_str})
+
+                tc_deltas = delta.get("tool_calls") or []
+                for tc in tc_deltas:
+                    idx = int(tc.get("index", 0))
+                    entry = tool_calls_map.setdefault(
+                        idx,
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if tc.get("id"):
+                        entry["id"] = str(tc["id"])
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["function"]["arguments"] += str(fn["arguments"])
+
+    tool_calls: List[Dict[str, Any]] = []
+    for idx in sorted(tool_calls_map.keys()):
+        tc = tool_calls_map[idx]
+        if not tc["id"]:
+            tc["id"] = f"call_{uuid.uuid4().hex[:12]}"
+        if tc["function"]["name"]:
+            tool_calls.append(tc)
+
+    return {
+        "role": "assistant",
+        "content": "".join(content_parts),
+        "reasoning": "".join(reasoning_parts),
+        "tool_calls": tool_calls,
+        "finish_reason": finish_reason or "stop",
+        "usage": usage,
+    }
+
+
+def _sse_frame(event: str, data: Dict[str, Any]) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+
+
+# ==============================================================================
+# Conservative Stream Loop Breaker (For /v1/* local proxy)
 # ==============================================================================
 def detect_degenerate_loop(buffer: str) -> bool:
-    """Returns True only if the tail repeats the exact same >=64-char chunk 4 times in a row."""
     if len(buffer) < 256:
         return False
     tail = buffer[-1600:]
@@ -2002,20 +2134,823 @@ def detect_degenerate_loop(buffer: str) -> bool:
 
 
 # ==============================================================================
-# FastAPI App (/health, /files/*, /v1/* proxy, /mcp)
+# Mobile-Friendly /chat Web UI (Embedded HTML/CSS/JS — Optimized for iPhone Safari)
+# ==============================================================================
+CHAT_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Salad AI Chat</title>
+<style>
+:root{
+  --bg:#0b0e14;--panel:#121722;--panel2:#192030;--border:#263044;
+  --text:#e8edf5;--muted:#8d9ab3;--accent:#4f8cff;--accent2:#2563eb;
+  --green:#22c55e;--amber:#f59e0b;--red:#ef4444;--user:#1d3557;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overscroll-behavior:none}
+.app{display:flex;flex-direction:column;height:100dvh;max-width:960px;margin:0 auto;position:relative}
+.topbar{
+  display:flex;align-items:center;gap:8px;padding:10px 12px;
+  padding-top:max(10px,env(safe-area-inset-top));
+  background:var(--panel);border-bottom:1px solid var(--border);flex-shrink:0;z-index:10
+}
+.btn{
+  background:var(--panel2);color:var(--text);border:1px solid var(--border);
+  border-radius:10px;padding:7px 11px;font-size:13px;font-weight:600;cursor:pointer;
+  display:inline-flex;align-items:center;gap:5px;white-space:nowrap
+}
+.btn:active{opacity:.75}
+.btn-primary{background:var(--accent2);border-color:var(--accent);color:#fff}
+.btn-amber{background:#3b2708;border-color:#925b0b;color:#fcd34d}
+.btn-danger{background:#3b1116;border-color:#7f1d1d;color:#fca5a5}
+.btn-sm{padding:5px 9px;font-size:12px;border-radius:8px}
+.title-wrap{flex:1;min-width:0;display:flex;flex-direction:column}
+.chat-title{font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta-row{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);margin-top:2px;overflow:hidden}
+.pill{background:var(--panel2);border:1px solid var(--border);border-radius:999px;padding:1px 7px;font-size:10.5px;color:var(--muted);white-space:nowrap}
+.pill.ok{color:#86efac;border-color:#166534;background:#0d2818}
+.pill.warn{color:#fcd34d;border-color:#925b0b;background:#2e1e06}
+.messages{flex:1;overflow-y:auto;padding:14px 12px 18px;display:flex;flex-direction:column;gap:12px;-webkit-overflow-scrolling:touch}
+.empty{margin:auto;text-align:center;max-width:340px;color:var(--muted);padding:20px}
+.empty h2{color:var(--text);font-size:18px;margin:0 0 8px}
+.empty p{font-size:13.5px;line-height:1.45;margin:0 0 14px}
+.quick-chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.msg{display:flex;flex-direction:column;max-width:100%}
+.msg.user{align-items:flex-end}
+.msg.assistant{align-items:flex-start}
+.bubble{
+  padding:11px 13px;border-radius:14px;font-size:15px;line-height:1.5;
+  word-break:break-word;max-width:92%
+}
+.msg.user .bubble{background:var(--user);border:1px solid #2b4c7e;border-bottom-right-radius:4px}
+.msg.assistant .bubble{background:var(--panel);border:1px solid var(--border);border-bottom-left-radius:4px;width:100%;max-width:100%}
+.msg.summary .bubble{background:#181e2c;border:1px dashed #3b5278;font-size:13px;color:#c7d4ea;width:100%;max-width:100%}
+.bubble pre{background:#090c10;border:1px solid var(--border);border-radius:9px;padding:10px;overflow-x:auto;font-size:12.5px;line-height:1.45;margin:8px 0}
+.bubble code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:#0d121c;padding:1px 5px;border-radius:5px}
+.bubble pre code{background:none;padding:0}
+.bubble a{color:#7cc0ff;text-decoration:underline}
+.tool-card{
+  margin:6px 0;background:#0e131e;border:1px solid var(--border);border-radius:10px;overflow:hidden;font-size:12.5px
+}
+.tool-card summary{
+  padding:8px 10px;cursor:pointer;list-style:none;display:flex;align-items:center;gap:7px;font-weight:600;color:#cbd5e1
+}
+.tool-card summary::-webkit-details-marker{display:none}
+.tool-badge{font-size:10.5px;padding:1px 6px;border-radius:6px;background:#1e293b;color:#93c5fd;font-family:ui-monospace,monospace}
+.tool-badge.err{background:#3b1116;color:#fca5a5}
+.tool-badge.run{background:#2e1e06;color:#fcd34d}
+.tool-body{border-top:1px solid var(--border);padding:8px 10px;font-family:ui-monospace,monospace;font-size:11.5px;white-space:pre-wrap;max-height:260px;overflow:auto;color:#b8c4d9}
+.think-card{margin:0 0 8px;background:#0e1420;border:1px solid #24304a;border-radius:10px;font-size:12.5px}
+.think-card summary{padding:7px 10px;cursor:pointer;color:#93c5fd;font-weight:600}
+.think-body{padding:8px 10px;border-top:1px solid #24304a;color:#9fb1cc;white-space:pre-wrap;font-size:12px;max-height:220px;overflow:auto}
+.banner{
+  margin:4px 0;padding:10px 12px;border-radius:12px;background:#261b08;border:1px solid #925b0b;
+  color:#fde68a;font-size:13px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:space-between
+}
+.status-line{font-size:12px;color:var(--muted);padding:0 14px 6px;min-height:18px;display:flex;align-items:center;gap:8px}
+.composer{
+  padding:8px 10px;padding-bottom:max(10px,env(safe-area-inset-bottom));
+  background:var(--panel);border-top:1px solid var(--border);display:flex;flex-direction:column;gap:7px;flex-shrink:0
+}
+.composer-tools{display:flex;align-items:center;gap:6px;overflow-x:auto;padding-bottom:2px}
+.composer-row{display:flex;align-items:flex-end;gap:8px}
+textarea#prompt{
+  flex:1;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:12px;
+  padding:10px 12px;font-size:16px;line-height:1.35;resize:none;max-height:140px;min-height:42px;
+  font-family:inherit;outline:none
+}
+textarea#prompt:focus{border-color:var(--accent)}
+.send-btn{height:42px;padding:0 16px;border-radius:12px;font-size:14px;font-weight:700}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:40;display:none}
+.overlay.open{display:block}
+.drawer{
+  position:fixed;top:0;bottom:0;width:min(340px,88vw);background:var(--panel);z-index:50;
+  display:flex;flex-direction:column;transition:transform .2s ease;
+  padding-top:max(12px,env(safe-area-inset-top));padding-bottom:max(12px,env(safe-area-inset-bottom))
+}
+.drawer.left{left:0;border-right:1px solid var(--border);transform:translateX(-100%)}
+.drawer.right{right:0;border-left:1px solid var(--border);transform:translateX(100%)}
+.drawer.open{transform:translateX(0)}
+.drawer-head{display:flex;align-items:center;justify-content:space-between;padding:8px 14px 12px;border-bottom:1px solid var(--border)}
+.drawer-head h3{margin:0;font-size:15px}
+.drawer-body{flex:1;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+.sess-item{
+  padding:10px 11px;border-radius:10px;border:1px solid var(--border);background:var(--bg);
+  cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px
+}
+.sess-item.active{border-color:var(--accent);background:#121e33}
+.sess-meta{min-width:0;flex:1}
+.sess-name{font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sess-sub{font-size:11px;color:var(--muted);margin-top:2px}
+.field{display:flex;flex-direction:column;gap:5px}
+.field label{font-size:12px;font-weight:600;color:var(--muted)}
+.field input,.field select,.field textarea{
+  background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:9px;
+  padding:9px 10px;font-size:16px;font-family:inherit;outline:none
+}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--accent)}
+.check-row{display:flex;align-items:center;justify-content:space-between;padding:6px 0;font-size:13.5px}
+.modal{
+  position:fixed;inset:0;background:rgba(5,8,14,.88);z-index:80;display:none;
+  align-items:center;justify-content:center;padding:18px
+}
+.modal.open{display:flex}
+.modal-card{
+  width:min(380px,100%);background:var(--panel);border:1px solid var(--border);
+  border-radius:16px;padding:18px;display:flex;flex-direction:column;gap:12px
+}
+.modal-card h2{margin:0;font-size:17px}
+.modal-card p{margin:0;font-size:13px;color:var(--muted);line-height:1.4}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <button class="btn btn-sm" id="btnSessions" title="Chats">☰</button>
+    <div class="title-wrap">
+      <div class="chat-title" id="chatTitle">Salad AI Chat</div>
+      <div class="meta-row">
+        <span class="pill" id="pillModel">loading…</span>
+        <span class="pill" id="pillTokens">0 tok</span>
+      </div>
+    </div>
+    <button class="btn btn-sm btn-amber" id="btnCompress" title="Compress older messages">Compress</button>
+    <button class="btn btn-sm" id="btnFiles" title="Browse /workspace files">Files</button>
+    <button class="btn btn-sm" id="btnSettings" title="Settings">⚙</button>
+  </header>
+
+  <main class="messages" id="messages"></main>
+  <div class="status-line" id="statusLine"></div>
+
+  <footer class="composer">
+    <div class="composer-tools">
+      <span class="pill" id="pillRounds">Cap: 8 rounds</span>
+      <span class="pill" id="pillTools">Tools: ON</span>
+      <button class="btn btn-sm" id="btnContinue" style="display:none">▶ Continue</button>
+      <button class="btn btn-sm" id="btnNewQuick">+ New</button>
+    </div>
+    <div class="composer-row">
+      <textarea id="prompt" rows="1" placeholder="Message OpenRouter + container tools…"></textarea>
+      <button class="btn btn-primary send-btn" id="btnSend">Send</button>
+      <button class="btn btn-danger send-btn" id="btnStop" style="display:none">Stop</button>
+    </div>
+  </footer>
+</div>
+
+<div class="overlay" id="overlay"></div>
+
+<aside class="drawer left" id="drawerSessions">
+  <div class="drawer-head">
+    <h3>Chats</h3>
+    <div style="display:flex;gap:6px">
+      <button class="btn btn-sm btn-primary" id="btnNewChat">+ New</button>
+      <button class="btn btn-sm" id="closeSessions">✕</button>
+    </div>
+  </div>
+  <div class="drawer-body" id="sessionList"></div>
+</aside>
+
+<aside class="drawer right" id="drawerSettings">
+  <div class="drawer-head">
+    <h3>Settings</h3>
+    <button class="btn btn-sm" id="closeSettings">✕</button>
+  </div>
+  <div class="drawer-body">
+    <div class="field">
+      <label>Model ID (any OpenRouter slug, or local:qwen4-35b-a3b)</label>
+      <input id="inpModel" list="modelList" placeholder="qwen/qwen3-coder">
+      <datalist id="modelList"></datalist>
+      <button class="btn btn-sm" id="btnRefreshModels">↻ Refresh OpenRouter Models</button>
+    </div>
+    <div class="field">
+      <label>Max Tool Rounds Per Turn (prevents runaway loops)</label>
+      <input id="inpMaxRounds" type="number" min="1" max="30" value="8">
+    </div>
+    <div class="check-row">
+      <span>Enable Container Tools</span>
+      <input id="chkTools" type="checkbox" checked style="width:20px;height:20px">
+    </div>
+    <div class="field">
+      <label>Auto-Compress Threshold (est. tokens, 0 = off)</label>
+      <input id="inpAutoCompress" type="number" min="0" step="5000" value="60000">
+    </div>
+    <div class="field">
+      <label>System Prompt</label>
+      <textarea id="inpSystem" rows="5"></textarea>
+    </div>
+    <div class="field">
+      <label>Override OpenRouter API Key (optional; server key used if blank)</label>
+      <input id="inpOrKey" type="password" placeholder="sk-or-v1-… (optional)">
+    </div>
+    <button class="btn btn-primary" id="btnSaveSettings">Save Settings</button>
+    <div class="field" style="border-top:1px solid var(--border);padding-top:10px">
+      <label>Server Status</label>
+      <div id="serverStatusBox" style="font-size:12px;color:var(--muted);line-height:1.5"></div>
+    </div>
+    <button class="btn btn-danger btn-sm" id="btnLogout">Switch Access Token</button>
+  </div>
+</aside>
+
+<div class="modal" id="authModal">
+  <div class="modal-card">
+    <h2>Unlock Salad AI Chat</h2>
+    <p>Enter your <code>MCP_TOKEN</code> (or <code>API_KEY</code>) to connect to your container.</p>
+    <input id="inpToken" type="password" placeholder="Paste MCP_TOKEN…" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px;font-size:16px">
+    <div id="authErr" style="color:#fca5a5;font-size:12.5px"></div>
+    <button class="btn btn-primary" id="btnLogin">Connect</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const urlToken = qs.get("token");
+  if (urlToken) {
+    localStorage.setItem("salad_chat_token", urlToken.trim());
+    qs.delete("token");
+    const clean = location.pathname + (qs.toString() ? "?" + qs.toString() : "");
+    history.replaceState({}, "", clean);
+  }
+
+  let TOKEN = localStorage.getItem("salad_chat_token") || "";
+  let OR_KEY_OVERRIDE = localStorage.getItem("salad_or_key") || "";
+  let CURRENT_SESSION = null;
+  let ABORT_CTRL = null;
+  let BUSY = false;
+
+  const $ = (id) => document.getElementById(id);
+  const messagesEl = $("messages");
+  const statusEl = $("statusLine");
+  const promptEl = $("prompt");
+
+  function authHeaders(extra = {}) {
+    const h = { ...extra };
+    if (TOKEN) h["Authorization"] = "Bearer " + TOKEN;
+    if (OR_KEY_OVERRIDE) h["X-OpenRouter-Key"] = OR_KEY_OVERRIDE;
+    return h;
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      ...opts,
+      headers: authHeaders({ "Content-Type": "application/json", ...(opts.headers || {}) })
+    });
+    if (res.status === 401) {
+      showAuth("Invalid or missing token.");
+      throw new Error("Unauthorized");
+    }
+    if (!res.ok) {
+      let detail = "HTTP " + res.status;
+      try { const j = await res.json(); detail = j.detail || j.error || detail; } catch {}
+      throw new Error(detail);
+    }
+    return res.json();
+  }
+
+  function showAuth(msg = "") {
+    $("authErr").textContent = msg;
+    $("authModal").classList.add("open");
+  }
+  function hideAuth() {
+    $("authModal").classList.remove("open");
+  }
+
+  function openDrawer(el) {
+    $("overlay").classList.add("open");
+    el.classList.add("open");
+  }
+  function closeDrawers() {
+    $("overlay").classList.remove("open");
+    $("drawerSessions").classList.remove("open");
+    $("drawerSettings").classList.remove("open");
+  }
+
+  function escHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderMarkdown(raw) {
+    const codeBlocks = [];
+    let text = String(raw || "").replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre><code>${escHtml(code)}</code></pre>`);
+      return `@@CODEBLOCK_${idx}@@`;
+    });
+    text = escHtml(text);
+    text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/files\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    text = text.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+    text = text.replace(/\n/g, "<br>");
+    for (let i = 0; i < codeBlocks.length; i++) {
+      text = text.replace(`@@CODEBLOCK_${i}@@`, codeBlocks[i]);
+    }
+    return text;
+  }
+
+  function setBusy(v, status = "") {
+    BUSY = v;
+    $("btnSend").style.display = v ? "none" : "inline-flex";
+    $("btnStop").style.display = v ? "inline-flex" : "none";
+    $("btnCompress").disabled = v;
+    statusEl.textContent = status;
+  }
+
+  function updateHeader() {
+    if (!CURRENT_SESSION) return;
+    $("chatTitle").textContent = CURRENT_SESSION.title || "New Chat";
+    const m = CURRENT_SESSION.model || "";
+    $("pillModel").textContent = m.length > 26 ? m.slice(0, 24) + "…" : m;
+    const est = CURRENT_SESSION.est_tokens || 0;
+    const pillTok = $("pillTokens");
+    pillTok.textContent = est >= 1000 ? (est / 1000).toFixed(1) + "k tok" : est + " tok";
+    const cap = CURRENT_SESSION.auto_compress_tokens || 60000;
+    pillTok.className = "pill" + (cap > 0 && est >= cap * 0.8 ? " warn" : "");
+    $("pillRounds").textContent = "Cap: " + (CURRENT_SESSION.max_tool_rounds || 8) + " rounds";
+    $("pillTools").textContent = "Tools: " + (CURRENT_SESSION.tools_enabled !== false ? "ON" : "OFF");
+  }
+
+  function renderToolCard(name, argsText, resultText, isErr, isRunning) {
+    const det = document.createElement("details");
+    det.className = "tool-card";
+    const badgeClass = isRunning ? "run" : (isErr ? "err" : "");
+    const badgeText = isRunning ? "running…" : (isErr ? "error" : "ok");
+    const preview = (argsText || "").replace(/\s+/g, " ").slice(0, 56);
+    det.innerHTML =
+      `<summary><span class="tool-badge ${badgeClass}">${escHtml(badgeText)}</span>` +
+      `<span>${escHtml(name)}</span>` +
+      `<span style="color:var(--muted);font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(preview)}</span></summary>` +
+      `<div class="tool-body"></div>`;
+    const body = det.querySelector(".tool-body");
+    body.textContent = (argsText ? "ARGS:\n" + argsText + "\n\n" : "") + (resultText ? "RESULT:\n" + resultText : "(running…)");
+    return det;
+  }
+
+  function renderMessages() {
+    messagesEl.innerHTML = "";
+    const msgs = (CURRENT_SESSION && CURRENT_SESSION.messages) || [];
+    if (!msgs.length) {
+      const emp = document.createElement("div");
+      emp.className = "empty";
+      emp.innerHTML =
+        `<h2>Salad AI Chat</h2>` +
+        `<p>OpenRouter models directly wired to your container's bash, files, background jobs, and web tools — with automatic tool-round caps and 1-tap Compress Chat.</p>` +
+        `<div class="quick-chips">` +
+        `<button class="btn btn-sm" data-q="List the files in /workspace and check container CPU/RAM/GPU status.">Check Workspace</button>` +
+        `<button class="btn btn-sm" data-q="List any running background jobs.">Check Jobs</button>` +
+        `</div>`;
+      emp.querySelectorAll("[data-q]").forEach((b) => {
+        b.onclick = () => { promptEl.value = b.dataset.q; sendMessage(); };
+      });
+      messagesEl.appendChild(emp);
+      return;
+    }
+
+    const toolResultById = {};
+    for (const m of msgs) {
+      if (m.role === "tool" && m.tool_call_id) toolResultById[m.tool_call_id] = m;
+    }
+
+    for (const m of msgs) {
+      if (m.role === "tool") continue;
+      const wrap = document.createElement("div");
+      wrap.className = "msg " + (m.is_summary ? "summary" : m.role);
+      const bub = document.createElement("div");
+      bub.className = "bubble";
+
+      if (m.reasoning) {
+        const th = document.createElement("details");
+        th.className = "think-card";
+        th.innerHTML = `<summary>Thinking</summary><div class="think-body"></div>`;
+        th.querySelector(".think-body").textContent = m.reasoning;
+        bub.appendChild(th);
+      }
+
+      if (m.content) {
+        const txt = document.createElement("div");
+        txt.innerHTML = renderMarkdown(m.content);
+        bub.appendChild(txt);
+      }
+
+      if (m.tool_calls && m.tool_calls.length) {
+        for (const tc of m.tool_calls) {
+          const fn = tc.function || {};
+          const res = toolResultById[tc.id];
+          bub.appendChild(
+            renderToolCard(
+              fn.name || "tool",
+              fn.arguments || "",
+              res ? res.content : "(no result)",
+              res ? !!res.is_error : false,
+              false
+            )
+          );
+        }
+      }
+
+      wrap.appendChild(bub);
+      messagesEl.appendChild(wrap);
+    }
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  async function loadConfigAndModels() {
+    try {
+      const cfg = await api("/api/chat/config");
+      const box = $("serverStatusBox");
+      box.innerHTML =
+        `Version: <strong>${escHtml(cfg.version)}</strong><br>` +
+        `OpenRouter key: <strong>${cfg.openrouter_key_set ? "configured" : "not set"}</strong><br>` +
+        `Local LLM: <strong>${cfg.local_llm_ready ? cfg.local_model : (cfg.skip_local_llm ? "skipped (OpenRouter-only)" : cfg.phase)}</strong><br>` +
+        `CloakBrowser: <strong>${cfg.browser_ready ? "ready" : "off/loading"}</strong><br>` +
+        `Tunnel: <strong>${escHtml(cfg.tunnel_url || cfg.tunnel_phase)}</strong>`;
+    } catch {}
+    refreshModels(false);
+  }
+
+  async function refreshModels(force = false) {
+    try {
+      const data = await api("/api/chat/models" + (force ? "?refresh=1" : ""));
+      const dl = $("modelList");
+      dl.innerHTML = "";
+      for (const m of (data.models || [])) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.label = m.name || m.id;
+        dl.appendChild(opt);
+      }
+    } catch {}
+  }
+
+  async function refreshSessionList() {
+    const data = await api("/api/chat/sessions");
+    const list = $("sessionList");
+    list.innerHTML = "";
+    for (const s of (data.sessions || [])) {
+      const item = document.createElement("div");
+      item.className = "sess-item" + (CURRENT_SESSION && CURRENT_SESSION.id === s.id ? " active" : "");
+      item.innerHTML =
+        `<div class="sess-meta"><div class="sess-name">${escHtml(s.title)}</div>` +
+        `<div class="sess-sub">${s.message_count} msgs · ${(s.est_tokens/1000).toFixed(1)}k tok</div></div>` +
+        `<button class="btn btn-sm btn-danger" title="Delete">✕</button>`;
+      item.querySelector(".sess-meta").onclick = async () => {
+        await openSession(s.id);
+        closeDrawers();
+      };
+      item.querySelector("button").onclick = async (e) => {
+        e.stopPropagation();
+        await api("/api/chat/sessions/" + s.id, { method: "DELETE" });
+        if (CURRENT_SESSION && CURRENT_SESSION.id === s.id) {
+          CURRENT_SESSION = null;
+          await ensureSession();
+        }
+        await refreshSessionList();
+      };
+      list.appendChild(item);
+    }
+    return data.sessions || [];
+  }
+
+  async function openSession(id) {
+    CURRENT_SESSION = await api("/api/chat/sessions/" + id);
+    localStorage.setItem("salad_last_session", CURRENT_SESSION.id);
+    syncSettingsInputs();
+    updateHeader();
+    renderMessages();
+    $("btnContinue").style.display = "none";
+  }
+
+  async function createNewChat() {
+    const model = CURRENT_SESSION ? CURRENT_SESSION.model : undefined;
+    const sess = await api("/api/chat/sessions", {
+      method: "POST",
+      body: JSON.stringify({ model })
+    });
+    CURRENT_SESSION = sess;
+    localStorage.setItem("salad_last_session", sess.id);
+    syncSettingsInputs();
+    updateHeader();
+    renderMessages();
+    $("btnContinue").style.display = "none";
+    await refreshSessionList();
+  }
+
+  async function ensureSession() {
+    const sessions = await refreshSessionList();
+    const lastId = localStorage.getItem("salad_last_session");
+    if (lastId && sessions.some((s) => s.id === lastId)) {
+      await openSession(lastId);
+    } else if (sessions.length) {
+      await openSession(sessions[0].id);
+    } else {
+      await createNewChat();
+    }
+  }
+
+  function syncSettingsInputs() {
+    if (!CURRENT_SESSION) return;
+    $("inpModel").value = CURRENT_SESSION.model || "";
+    $("inpMaxRounds").value = CURRENT_SESSION.max_tool_rounds || 8;
+    $("chkTools").checked = CURRENT_SESSION.tools_enabled !== false;
+    $("inpAutoCompress").value = CURRENT_SESSION.auto_compress_tokens ?? 60000;
+    $("inpSystem").value = CURRENT_SESSION.system_prompt || "";
+    $("inpOrKey").value = OR_KEY_OVERRIDE;
+  }
+
+  async function compressNow() {
+    if (!CURRENT_SESSION || BUSY) return;
+    setBusy(true, "Compressing older messages…");
+    try {
+      const res = await api("/api/chat/compress", {
+        method: "POST",
+        body: JSON.stringify({ session_id: CURRENT_SESSION.id })
+      });
+      await openSession(CURRENT_SESSION.id);
+      await refreshSessionList();
+      statusEl.textContent = res.compressed
+        ? `Compressed ${res.compacted_messages} msgs (${(res.before_tokens/1000).toFixed(1)}k → ${(res.after_tokens/1000).toFixed(1)}k tok)`
+        : (res.reason || "Already compact.");
+    } catch (e) {
+      statusEl.textContent = "Compress failed: " + e.message;
+    } finally {
+      setBusy(false, statusEl.textContent);
+    }
+  }
+
+  async function sendMessage(overrideText = null) {
+    if (BUSY || !CURRENT_SESSION) return;
+    const text = (overrideText !== null ? overrideText : promptEl.value).trim();
+    if (!text) return;
+
+    if (overrideText === null) {
+      promptEl.value = "";
+      promptEl.style.height = "auto";
+    }
+    $("btnContinue").style.display = "none";
+
+    const emptyEl = messagesEl.querySelector(".empty");
+    if (emptyEl) emptyEl.remove();
+
+    const userWrap = document.createElement("div");
+    userWrap.className = "msg user";
+    userWrap.innerHTML = `<div class="bubble">${renderMarkdown(text)}</div>`;
+    messagesEl.appendChild(userWrap);
+
+    const asstWrap = document.createElement("div");
+    asstWrap.className = "msg assistant";
+    const asstBub = document.createElement("div");
+    asstBub.className = "bubble";
+    asstWrap.appendChild(asstBub);
+    messagesEl.appendChild(asstWrap);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+
+    let thinkDetails = null;
+    let thinkBody = null;
+    let textDiv = null;
+    let rawText = "";
+    const activeCards = {};
+
+    ABORT_CTRL = new AbortController();
+    setBusy(true, "Connecting…");
+
+    try {
+      const resp = await fetch("/api/chat/send", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          session_id: CURRENT_SESSION.id,
+          message: text,
+          model: CURRENT_SESSION.model,
+          max_tool_rounds: CURRENT_SESSION.max_tool_rounds,
+          tools_enabled: CURRENT_SESSION.tools_enabled
+        }),
+        signal: ABORT_CTRL.signal
+      });
+
+      if (resp.status === 401) {
+        showAuth("Session unauthorized.");
+        throw new Error("Unauthorized");
+      }
+      if (!resp.ok) {
+        let detail = "HTTP " + resp.status;
+        try { const j = await resp.json(); detail = j.detail || detail; } catch {}
+        throw new Error(detail);
+      }
+
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let hitCap = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let sep;
+        while ((sep = buf.indexOf("\n\n")) !== -1) {
+          const block = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          let ev = "message";
+          const dataLines = [];
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) ev = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          if (!dataLines.length) continue;
+          let payload = {};
+          try { payload = JSON.parse(dataLines.join("\n")); } catch { continue; }
+
+          if (ev === "status") {
+            statusEl.textContent = payload.text || "";
+          } else if (ev === "auto_compressed") {
+            const b = document.createElement("div");
+            b.className = "banner";
+            b.textContent = `Auto-compressed older chat (${(payload.before_tokens/1000).toFixed(1)}k → ${(payload.after_tokens/1000).toFixed(1)}k tok)`;
+            messagesEl.insertBefore(b, userWrap);
+          } else if (ev === "reasoning") {
+            if (!thinkDetails) {
+              thinkDetails = document.createElement("details");
+              thinkDetails.className = "think-card";
+              thinkDetails.innerHTML = `<summary>Thinking…</summary><div class="think-body"></div>`;
+              thinkBody = thinkDetails.querySelector(".think-body");
+              asstBub.appendChild(thinkDetails);
+            }
+            thinkBody.textContent += payload.text || "";
+          } else if (ev === "token") {
+            if (!textDiv) {
+              textDiv = document.createElement("div");
+              asstBub.appendChild(textDiv);
+            }
+            rawText += payload.text || "";
+            textDiv.innerHTML = renderMarkdown(rawText);
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          } else if (ev === "tool_start") {
+            textDiv = null;
+            rawText = "";
+            const card = renderToolCard(payload.name, payload.arguments || "", "", false, true);
+            activeCards[payload.id] = card;
+            asstBub.appendChild(card);
+            statusEl.textContent = `Round ${payload.round}/${payload.max_rounds}: running ${payload.name}…`;
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          } else if (ev === "tool_result") {
+            const card = activeCards[payload.id];
+            if (card) {
+              const badge = card.querySelector(".tool-badge");
+              badge.className = "tool-badge" + (payload.is_error ? " err" : "");
+              badge.textContent = payload.is_error ? "error" : `ok (${payload.elapsed_ms}ms)`;
+              card.querySelector(".tool-body").textContent =
+                `ARGS:\n${payload.arguments || ""}\n\nRESULT:\n${payload.output || ""}`;
+            }
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          } else if (ev === "round_cap") {
+            hitCap = true;
+            const ban = document.createElement("div");
+            ban.className = "banner";
+            ban.innerHTML =
+              `<span>Paused at tool-round cap (${payload.rounds}/${payload.max_rounds}) to prevent hangs.</span>` +
+              `<div style="display:flex;gap:6px"><button class="btn btn-sm btn-amber" data-act="compress">Compress</button>` +
+              `<button class="btn btn-sm btn-primary" data-act="cont">Continue</button></div>`;
+            ban.querySelector('[data-act="compress"]').onclick = () => compressNow();
+            ban.querySelector('[data-act="cont"]').onclick = () => sendMessage("continue");
+            asstBub.appendChild(ban);
+            $("btnContinue").style.display = "inline-flex";
+          } else if (ev === "error") {
+            const errDiv = document.createElement("div");
+            errDiv.style.color = "#fca5a5";
+            errDiv.style.marginTop = "6px";
+            errDiv.textContent = "Error: " + (payload.message || "unknown error");
+            asstBub.appendChild(errDiv);
+          } else if (ev === "done") {
+            if (thinkDetails) thinkDetails.querySelector("summary").textContent = "Thinking";
+            if (payload.est_tokens !== undefined) {
+              CURRENT_SESSION.est_tokens = payload.est_tokens;
+              if (payload.title) CURRENT_SESSION.title = payload.title;
+              updateHeader();
+            }
+            statusEl.textContent = hitCap
+              ? "Paused at tool-round cap — tap Compress or Continue."
+              : `Done (${payload.rounds || 0} tool rounds · ${((payload.est_tokens || 0)/1000).toFixed(1)}k est tok)`;
+          }
+        }
+      }
+      await openSession(CURRENT_SESSION.id);
+      if (hitCap) $("btnContinue").style.display = "inline-flex";
+      await refreshSessionList();
+    } catch (e) {
+      if (e.name === "AbortError") {
+        statusEl.textContent = "Stopped.";
+      } else {
+        statusEl.textContent = "Error: " + e.message;
+        const errDiv = document.createElement("div");
+        errDiv.style.color = "#fca5a5";
+        errDiv.textContent = "Error: " + e.message;
+        asstBub.appendChild(errDiv);
+      }
+    } finally {
+      ABORT_CTRL = null;
+      setBusy(false, statusEl.textContent);
+    }
+  }
+
+  $("btnSessions").onclick = () => openDrawer($("drawerSessions"));
+  $("closeSessions").onclick = closeDrawers;
+  $("btnSettings").onclick = () => { syncSettingsInputs(); openDrawer($("drawerSettings")); };
+  $("closeSettings").onclick = closeDrawers;
+  $("overlay").onclick = closeDrawers;
+  $("btnNewChat").onclick = async () => { await createNewChat(); closeDrawers(); };
+  $("btnNewQuick").onclick = () => createNewChat();
+  $("btnCompress").onclick = compressNow;
+  $("btnContinue").onclick = () => sendMessage("continue");
+  $("btnFiles").onclick = () => {
+    const u = "/files?html=1" + (TOKEN ? "&token=" + encodeURIComponent(TOKEN) : "");
+    window.open(u, "_blank");
+  };
+  $("btnRefreshModels").onclick = () => refreshModels(true);
+  $("btnSaveSettings").onclick = async () => {
+    if (!CURRENT_SESSION) return;
+    OR_KEY_OVERRIDE = $("inpOrKey").value.trim();
+    if (OR_KEY_OVERRIDE) localStorage.setItem("salad_or_key", OR_KEY_OVERRIDE);
+    else localStorage.removeItem("salad_or_key");
+    const patch = {
+      model: $("inpModel").value.trim() || CURRENT_SESSION.model,
+      max_tool_rounds: Math.max(1, Math.min(30, parseInt($("inpMaxRounds").value || "8", 10))),
+      tools_enabled: $("chkTools").checked,
+      auto_compress_tokens: Math.max(0, parseInt($("inpAutoCompress").value || "0", 10)),
+      system_prompt: $("inpSystem").value
+    };
+    CURRENT_SESSION = await api("/api/chat/sessions/" + CURRENT_SESSION.id, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    });
+    updateHeader();
+    closeDrawers();
+    statusEl.textContent = "Settings saved.";
+  };
+  $("btnLogout").onclick = () => {
+    localStorage.removeItem("salad_chat_token");
+    TOKEN = "";
+    closeDrawers();
+    showAuth("");
+  };
+  $("btnLogin").onclick = async () => {
+    TOKEN = $("inpToken").value.trim();
+    localStorage.setItem("salad_chat_token", TOKEN);
+    try {
+      await api("/api/chat/config");
+      hideAuth();
+      await init();
+    } catch {
+      showAuth("Token rejected by server.");
+    }
+  };
+  $("btnSend").onclick = () => sendMessage();
+  $("btnStop").onclick = () => { if (ABORT_CTRL) ABORT_CTRL.abort(); };
+  promptEl.addEventListener("input", () => {
+    promptEl.style.height = "auto";
+    promptEl.style.height = Math.min(promptEl.scrollHeight, 140) + "px";
+  });
+  promptEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && window.innerWidth > 720) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+
+  async function init() {
+    try {
+      await loadConfigAndModels();
+      await ensureSession();
+    } catch (e) {
+      if (e.message !== "Unauthorized") statusEl.textContent = "Init error: " + e.message;
+    }
+  }
+  init();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# ==============================================================================
+# FastAPI App (/chat, /api/chat/*, /health, /files/*, /v1/*, /mcp)
 # ==============================================================================
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config v2.7.1-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
-        f"queue_maxsize={SSE_QUEUE_MAXSIZE} | keepalive={SSE_KEEPALIVE_SEC:.1f}s | "
-        f"uvicorn_keepalive={UVICORN_KEEPALIVE_SEC}s | read_timeout={UPSTREAM_READ_TIMEOUT:.0f}s | "
-        f"mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | repair_lora={USE_REPAIR_LORA} | mtp={ENABLE_MTP} | "
-        f"loop_breaker={ENABLE_LOOP_BREAKER} | loopguard={USE_LOOPGUARD_TEMPLATE} | "
-        f"think_budget={THINK_HARD_BUDGET} | cloakbrowser={USE_CLOAKBROWSER} | "
-        f"anim_skills={INSTALL_ANIMATION_SKILLS} (voice={ANIMATION_SKILLS_VOICE}) | "
-        f"ricks_skill={INSTALL_RICKS_SKILL} (blender={BLENDER_VERSION}) | "
-        f"cloudflared={ENABLE_CLOUDFLARED} (mode={RUNTIME['tunnel_mode']}, proto={CLOUDFLARED_PROTOCOL})"
+        f"Config v3.0-ai: skip_local_llm={SKIP_LOCAL_LLM} | openrouter_key_set={bool(OPENROUTER_API_KEY)} | "
+        f"openrouter_default={OPENROUTER_DEFAULT_MODEL} | max_tool_rounds={MAX_TOOL_ROUNDS_PER_TURN} | "
+        f"auto_compress={AUTO_COMPRESS_TOKENS} | mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | "
+        f"cloakbrowser={USE_CLOAKBROWSER} | cloudflared={ENABLE_CLOUDFLARED} "
+        f"(mode={RUNTIME['tunnel_mode']}, proto={CLOUDFLARED_PROTOCOL})"
     )
     threading.Thread(target=bootstrap_worker, daemon=True).start()
     if ENABLE_CLOUDFLARED:
@@ -2027,7 +2962,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="SaladCloud Qwen4-35B-A3B Uncensored + MCP + Animation Skills + Ricks Clip Skill Gateway",
+    title="SaladCloud AI Chat (OpenRouter & Local LLM) + Workspace Tools Gateway",
     lifespan=lifespan,
 )
 
@@ -2064,7 +2999,7 @@ def verify_file_auth(authorization: Optional[str], query_token: Optional[str]) -
     if query_token and hmac.compare_digest(query_token.strip(), expected):
         return
     _check_bearer(
-        authorization, expected, "Invalid file token (pass ?token=MCP_TOKEN or Bearer header)"
+        authorization, expected, "Invalid token (pass ?token=MCP_TOKEN or Authorization: Bearer)"
     )
 
 
@@ -2086,46 +3021,29 @@ def _remember_request_origin(request: Request) -> None:
 async def root() -> JSONResponse:
     return JSONResponse(
         {
-            "service": "salad-qwen4-mcp",
-            "version": "2.7.1",
+            "service": "salad-ai-chat",
+            "version": "3.0.0",
             "ready": RUNTIME["ready"],
             "phase": RUNTIME["phase"],
-            "hf_repo": HF_REPO,
+            "skip_local_llm": SKIP_LOCAL_LLM,
+            "local_llm_ready": RUNTIME["local_llm_ready"],
+            "openrouter_key_set": bool(OPENROUTER_API_KEY),
+            "openrouter_default_model": OPENROUTER_DEFAULT_MODEL,
+            "max_tool_rounds_per_turn": MAX_TOOL_ROUNDS_PER_TURN,
+            "auto_compress_tokens": AUTO_COMPRESS_TOKENS,
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
             "vram_total_mib": RUNTIME["vram_total_mib"],
             "ram_total_gib": RUNTIME["ram_total_gib"],
             "disk_free_gb": RUNTIME["disk_free_gb"],
-            "variant": RUNTIME["variant"],
-            "gguf": os.path.basename(RUNTIME["gguf_path"]) if RUNTIME["gguf_path"] else None,
-            "repair_lora": os.path.basename(RUNTIME["lora_path"]) if RUNTIME["lora_path"] else None,
-            "mtp_active": RUNTIME["mtp_active"],
-            "lazy_mode_active": RUNTIME["lazy_mode_active"],
             "browser_ready": RUNTIME["browser_ready"],
-            "anim_skills_ready": RUNTIME["anim_skills_ready"],
-            "anim_skills_phase": RUNTIME["anim_skills_phase"],
-            "anim_skills_error": RUNTIME["anim_skills_error"],
-            "anim_skills_voice": RUNTIME["anim_skills_voice"],
-            "ricks_ready": RUNTIME["ricks_ready"],
-            "ricks_phase": RUNTIME["ricks_phase"],
-            "ricks_error": RUNTIME["ricks_error"],
-            "blender_version": RUNTIME["blender_version"],
-            "node_version": RUNTIME["node_version"],
-            "ffmpeg_ready": RUNTIME["ffmpeg_ready"],
-            "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
             "tunnel_mode": RUNTIME["tunnel_mode"],
             "tunnel_ready": RUNTIME["tunnel_ready"],
             "tunnel_phase": RUNTIME["tunnel_phase"],
             "tunnel_url": RUNTIME["tunnel_url"],
             "tunnel_error": RUNTIME["tunnel_error"],
-            "model": RUNTIME["served_model"],
-            "think_model": RUNTIME["think_model"],
-            "ctx": RUNTIME["chosen_ctx"],
-            "sse_queue_maxsize": SSE_QUEUE_MAXSIZE,
-            "sse_keepalive_sec": SSE_KEEPALIVE_SEC,
-            "uvicorn_keepalive_sec": UVICORN_KEEPALIVE_SEC,
-            "upstream_read_timeout": UPSTREAM_READ_TIMEOUT,
-            "mcp_max_output_chars": MCP_MAX_OUTPUT_CHARS,
+            "chat_path": "/chat",
+            "files_path": "/files?html=1",
         }
     )
 
@@ -2137,10 +3055,10 @@ async def health() -> JSONResponse:
             status_code=503,
             content={
                 "status": "starting",
+                "version": "3.0.0",
                 "phase": RUNTIME["phase"],
-                "gpu_profile": RUNTIME["gpu_profile"],
-                "anim_skills_phase": RUNTIME["anim_skills_phase"],
-                "ricks_phase": RUNTIME["ricks_phase"],
+                "skip_local_llm": SKIP_LOCAL_LLM,
+                "openrouter_key_set": bool(OPENROUTER_API_KEY),
                 "tunnel_mode": RUNTIME["tunnel_mode"],
                 "tunnel_ready": RUNTIME["tunnel_ready"],
                 "tunnel_phase": RUNTIME["tunnel_phase"],
@@ -2152,33 +3070,24 @@ async def health() -> JSONResponse:
         status_code=200,
         content={
             "status": "ok",
-            "version": "2.7.1",
-            "hf_repo": HF_REPO,
+            "version": "3.0.0",
+            "skip_local_llm": SKIP_LOCAL_LLM,
+            "local_llm_ready": RUNTIME["local_llm_ready"],
+            "openrouter_key_set": bool(OPENROUTER_API_KEY),
+            "openrouter_default_model": OPENROUTER_DEFAULT_MODEL,
+            "max_tool_rounds_per_turn": MAX_TOOL_ROUNDS_PER_TURN,
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
-            "variant": RUNTIME["variant"],
-            "model": RUNTIME["served_model"],
-            "think_model": RUNTIME["think_model"],
             "ctx": RUNTIME["chosen_ctx"],
-            "mtp_active": RUNTIME["mtp_active"],
-            "lazy_mode_active": RUNTIME["lazy_mode_active"],
-            "sse_queue_maxsize": SSE_QUEUE_MAXSIZE,
-            "sse_keepalive_sec": SSE_KEEPALIVE_SEC,
             "browser_ready": RUNTIME["browser_ready"],
-            "anim_skills_ready": RUNTIME["anim_skills_ready"],
-            "anim_skills_phase": RUNTIME["anim_skills_phase"],
-            "anim_skills_voice": RUNTIME["anim_skills_voice"],
-            "ricks_ready": RUNTIME["ricks_ready"],
-            "ricks_phase": RUNTIME["ricks_phase"],
-            "blender_version": RUNTIME["blender_version"],
-            "node_version": RUNTIME["node_version"],
-            "ffmpeg_ready": RUNTIME["ffmpeg_ready"],
-            "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
             "tunnel_mode": RUNTIME["tunnel_mode"],
             "tunnel_ready": RUNTIME["tunnel_ready"],
             "tunnel_phase": RUNTIME["tunnel_phase"],
             "tunnel_url": RUNTIME["tunnel_url"],
             "tunnel_error": RUNTIME["tunnel_error"],
+            "chat_url": (
+                f"{RUNTIME['tunnel_url']}/chat" if RUNTIME.get("tunnel_url") else "/chat"
+            ),
         },
     )
 
@@ -2191,7 +3100,444 @@ async def well_known_not_found(_path: str) -> JSONResponse:
 
 
 # ==============================================================================
-# Token-Protected /files Browser & MP4/PNG Range-Streaming Download Routes
+# /chat Web UI & /api/chat/* Endpoints
+# ==============================================================================
+@app.get("/chat")
+async def chat_ui(request: Request) -> HTMLResponse:
+    _remember_request_origin(request)
+    return HTMLResponse(
+        content=CHAT_HTML,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/chat/config")
+async def api_chat_config(
+    request: Request,
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    verify_file_auth(authorization, token)
+    _remember_request_origin(request)
+    return JSONResponse(
+        {
+            "version": "3.0.0",
+            "skip_local_llm": SKIP_LOCAL_LLM,
+            "local_llm_ready": RUNTIME["local_llm_ready"],
+            "local_model": f"local:{MODEL_ALIAS}" if RUNTIME["local_llm_ready"] else None,
+            "phase": RUNTIME["phase"],
+            "openrouter_key_set": bool(OPENROUTER_API_KEY),
+            "default_model": _default_chat_model(),
+            "max_tool_rounds_per_turn": MAX_TOOL_ROUNDS_PER_TURN,
+            "auto_compress_tokens": AUTO_COMPRESS_TOKENS,
+            "browser_ready": RUNTIME["browser_ready"],
+            "tunnel_url": RUNTIME["tunnel_url"],
+            "tunnel_phase": RUNTIME["tunnel_phase"],
+            "tools": [t["name"] for t in MCP_TOOLS],
+        }
+    )
+
+
+@app.get("/api/chat/models")
+async def api_chat_models(
+    refresh: bool = Query(default=False),
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    verify_file_auth(authorization, token)
+    models: List[Dict[str, str]] = []
+    if RUNTIME["local_llm_ready"]:
+        models.append({"id": f"local:{MODEL_ALIAS}", "name": f"Local {MODEL_ALIAS} (fast)"})
+        models.append({"id": f"local:{THINK_ALIAS}", "name": f"Local {THINK_ALIAS} (thinking)"})
+
+    now = time.time()
+    if refresh or (now - MODELS_CACHE["ts"] > 600) or not MODELS_CACHE["models"]:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                r = await client.get(f"{OPENROUTER_BASE_URL}/models")
+                if r.status_code == 200:
+                    raw_list = (r.json() or {}).get("data") or []
+                    parsed = [
+                        {"id": str(item["id"]), "name": str(item.get("name") or item["id"])}
+                        for item in raw_list
+                        if item.get("id")
+                    ]
+                    if parsed:
+                        MODELS_CACHE["models"] = parsed
+                        MODELS_CACHE["ts"] = now
+        except Exception as e:
+            log(f"OpenRouter /models fetch failed: {e}")
+
+    or_models = MODELS_CACHE["models"] or [
+        {"id": OPENROUTER_DEFAULT_MODEL, "name": OPENROUTER_DEFAULT_MODEL},
+        {"id": "openrouter/auto", "name": "OpenRouter Auto"},
+        {"id": "anthropic/claude-sonnet-4", "name": "Claude Sonnet 4"},
+        {"id": "google/gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
+        {"id": "nvidia/nemotron-3.5-lightning:free", "name": "Nemotron 3.5 Lightning (Free, 1M)"},
+    ]
+    return JSONResponse({"models": models + or_models})
+
+
+@app.get("/api/chat/sessions")
+async def api_list_sessions(
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    verify_file_auth(authorization, token)
+    return JSONResponse({"sessions": list_sessions_meta()})
+
+
+@app.post("/api/chat/sessions")
+async def api_create_session(
+    request: Request,
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    verify_file_auth(authorization, token)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    sess = create_session(
+        title=body.get("title") or "New Chat",
+        model=body.get("model"),
+        system_prompt=body.get("system_prompt"),
+    )
+    sess["est_tokens"] = estimate_messages_tokens(sess["messages"])
+    return JSONResponse(sess)
+
+
+@app.get("/api/chat/sessions/{session_id}")
+async def api_get_session(
+    session_id: str,
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    verify_file_auth(authorization, token)
+    sess = load_session(session_id)
+    sess["est_tokens"] = estimate_messages_tokens(sess["messages"])
+    return JSONResponse(sess)
+
+
+@app.patch("/api/chat/sessions/{session_id}")
+async def api_update_session(
+    session_id: str,
+    request: Request,
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    verify_file_auth(authorization, token)
+    sess = load_session(session_id)
+    body = await request.json()
+    if "title" in body and body["title"]:
+        sess["title"] = str(body["title"]).strip()[:80]
+    if "model" in body and body["model"]:
+        sess["model"] = str(body["model"]).strip()
+    if "system_prompt" in body:
+        sess["system_prompt"] = str(body["system_prompt"] or "")
+    if "max_tool_rounds" in body:
+        sess["max_tool_rounds"] = max(1, min(30, int(body["max_tool_rounds"])))
+    if "tools_enabled" in body:
+        sess["tools_enabled"] = bool(body["tools_enabled"])
+    if "auto_compress_tokens" in body:
+        sess["auto_compress_tokens"] = max(0, int(body["auto_compress_tokens"]))
+    save_session(sess)
+    sess["est_tokens"] = estimate_messages_tokens(sess["messages"])
+    return JSONResponse(sess)
+
+
+@app.delete("/api/chat/sessions/{session_id}")
+async def api_delete_session(
+    session_id: str,
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> JSONResponse:
+    verify_file_auth(authorization, token)
+    delete_session(session_id)
+    return JSONResponse({"deleted": session_id})
+
+
+@app.post("/api/chat/compress")
+async def api_compress_chat(
+    request: Request,
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+    x_openrouter_key: Optional[str] = Header(default=None, alias="X-OpenRouter-Key"),
+) -> JSONResponse:
+    verify_file_auth(authorization, token)
+    body = await request.json()
+    sid = str(body.get("session_id") or "").strip()
+    keep_recent = int(body.get("keep_recent") or COMPRESS_KEEP_RECENT)
+    sess = load_session(sid)
+    result = await compress_session_messages(
+        sess, keep_recent_turns=keep_recent, override_openrouter_key=(x_openrouter_key or "")
+    )
+    return JSONResponse(result)
+
+
+@app.post("/api/chat/send")
+async def api_chat_send(
+    request: Request,
+    token: Optional[str] = Query(default=None),
+    authorization: Optional[str] = Header(default=None),
+    x_openrouter_key: Optional[str] = Header(default=None, alias="X-OpenRouter-Key"),
+):
+    verify_file_auth(authorization, token)
+    _remember_request_origin(request)
+    body = await request.json()
+    sid = str(body.get("session_id") or "").strip()
+    user_text = str(body.get("message") or "").strip()
+    if not user_text:
+        raise HTTPException(status_code=400, detail="message is required")
+
+    sess = load_session(sid)
+    if body.get("model"):
+        sess["model"] = str(body["model"]).strip()
+    if body.get("max_tool_rounds") is not None:
+        sess["max_tool_rounds"] = max(1, min(30, int(body["max_tool_rounds"])))
+    if body.get("tools_enabled") is not None:
+        sess["tools_enabled"] = bool(body["tools_enabled"])
+
+    max_rounds = max(1, min(30, int(sess.get("max_tool_rounds") or MAX_TOOL_ROUNDS_PER_TURN)))
+    tools_enabled = bool(sess.get("tools_enabled", True)) and bool(OPENAI_TOOLS)
+    or_override = (x_openrouter_key or "").strip()
+
+    endpoint, eff_model, headers, backend = _resolve_backend(sess["model"], or_override)
+
+    async def event_stream():
+        queue: asyncio.Queue = asyncio.Queue(maxsize=SSE_QUEUE_MAXSIZE)
+        sentinel = object()
+
+        async def emit(event: str, data: Dict[str, Any]) -> None:
+            await asyncio.wait_for(queue.put(_sse_frame(event, data)), timeout=30.0)
+
+        async def run_agent() -> None:
+            tool_rounds_done = 0
+            try:
+                auto_thresh = int(sess.get("auto_compress_tokens") or 0)
+                cur_est = estimate_messages_tokens(sess["messages"])
+                if auto_thresh > 0 and cur_est >= auto_thresh and len(sess["messages"]) >= 6:
+                    await emit("status", {"text": "Auto-compressing older chat…"})
+                    try:
+                        comp = await compress_session_messages(
+                            sess,
+                            keep_recent_turns=COMPRESS_KEEP_RECENT,
+                            override_openrouter_key=or_override,
+                        )
+                        if comp.get("compressed"):
+                            await emit("auto_compressed", comp)
+                    except Exception as ce:
+                        log(f"Auto-compress skipped due to error: {ce}")
+
+                if not sess["messages"] or sess.get("title") in ("New Chat", "Untitled"):
+                    sess["title"] = user_text.splitlines()[0][:52].strip() or "New Chat"
+                sess["messages"].append({"role": "user", "content": user_text, "ts": time.time()})
+                save_session(sess)
+
+                while True:
+                    api_msgs = _build_api_messages(sess)
+                    payload: Dict[str, Any] = {
+                        "model": eff_model,
+                        "messages": api_msgs,
+                        "stream": True,
+                    }
+                    if tools_enabled:
+                        payload["tools"] = OPENAI_TOOLS
+                        payload["tool_choice"] = "auto"
+                    if backend == "local":
+                        payload, _ = _prepare_qwen4_payload(payload)
+
+                    await emit(
+                        "status",
+                        {
+                            "text": (
+                                f"Thinking ({eff_model})…"
+                                if tool_rounds_done == 0
+                                else f"Round {tool_rounds_done}/{max_rounds}: thinking ({eff_model})…"
+                            )
+                        },
+                    )
+                    asst = await _stream_llm_round(endpoint, headers, payload, emit)
+
+                    stored_asst: Dict[str, Any] = {
+                        "role": "assistant",
+                        "content": asst["content"],
+                        "ts": time.time(),
+                    }
+                    if asst["reasoning"]:
+                        stored_asst["reasoning"] = asst["reasoning"]
+                    if asst["tool_calls"]:
+                        stored_asst["tool_calls"] = asst["tool_calls"]
+                    sess["messages"].append(stored_asst)
+                    save_session(sess)
+
+                    if not asst["tool_calls"] or not tools_enabled:
+                        break
+
+                    tool_rounds_done += 1
+                    for tc in asst["tool_calls"]:
+                        tc_id = tc["id"]
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name") or "")
+                        raw_args = str(fn.get("arguments") or "{}")
+                        try:
+                            parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                            if not isinstance(parsed_args, dict):
+                                parsed_args = {}
+                        except Exception:
+                            parsed_args = {}
+
+                        await emit(
+                            "tool_start",
+                            {
+                                "id": tc_id,
+                                "name": t_name,
+                                "arguments": raw_args,
+                                "round": tool_rounds_done,
+                                "max_rounds": max_rounds,
+                            },
+                        )
+
+                        t0 = time.time()
+                        log(f"CHAT tool start session={sess['id']} round={tool_rounds_done}/{max_rounds} tool={t_name}")
+                        output, is_err = await asyncio.to_thread(execute_mcp_tool, t_name, parsed_args)
+                        elapsed_ms = int((time.time() - t0) * 1000)
+                        log(
+                            f"CHAT tool done session={sess['id']} tool={t_name} "
+                            f"is_err={is_err} chars={len(output)} elapsed_ms={elapsed_ms}"
+                        )
+
+                        sess["messages"].append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "name": t_name,
+                                "content": output,
+                                "is_error": is_err,
+                                "ts": time.time(),
+                            }
+                        )
+                        save_session(sess)
+
+                        await emit(
+                            "tool_result",
+                            {
+                                "id": tc_id,
+                                "name": t_name,
+                                "arguments": raw_args,
+                                "output": output,
+                                "is_error": is_err,
+                                "elapsed_ms": elapsed_ms,
+                            },
+                        )
+
+                    if tool_rounds_done >= max_rounds:
+                        await emit("status", {"text": f"Reached {max_rounds}-round cap — summarizing checkpoint…"})
+                        summary_msgs = _build_api_messages(sess) + [
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"[System Notice: Tool-call cap ({max_rounds} rounds) reached for this turn. "
+                                    "Do NOT call any more tools. Write a concise 3-5 line checkpoint summary of what "
+                                    "you completed and what remains so the user can tap Compress or Continue.]"
+                                ),
+                            }
+                        ]
+                        cap_payload: Dict[str, Any] = {
+                            "model": eff_model,
+                            "messages": summary_msgs,
+                            "stream": True,
+                            "tools": OPENAI_TOOLS,
+                            "tool_choice": "none",
+                        }
+                        if backend == "local":
+                            cap_payload, _ = _prepare_qwen4_payload(cap_payload)
+                        try:
+                            cap_asst = await _stream_llm_round(endpoint, headers, cap_payload, emit)
+                            if cap_asst["content"]:
+                                sess["messages"].append(
+                                    {
+                                        "role": "assistant",
+                                        "content": cap_asst["content"],
+                                        "ts": time.time(),
+                                    }
+                                )
+                                save_session(sess)
+                        except Exception as cap_err:
+                            log(f"Checkpoint summary call failed ({cap_err}); pausing cleanly.")
+
+                        await emit("round_cap", {"rounds": tool_rounds_done, "max_rounds": max_rounds})
+                        break
+
+                await emit(
+                    "done",
+                    {
+                        "rounds": tool_rounds_done,
+                        "est_tokens": estimate_messages_tokens(sess["messages"]),
+                        "title": sess["title"],
+                    },
+                )
+            except asyncio.CancelledError:
+                log(f"CHAT stream cancelled by client session={sess['id']}")
+                raise
+            except Exception as e:
+                log(f"CHAT stream error session={sess['id']}: {type(e).__name__}: {e}")
+                try:
+                    await emit("error", {"message": f"{type(e).__name__}: {e}"})
+                    await emit(
+                        "done",
+                        {
+                            "rounds": tool_rounds_done,
+                            "est_tokens": estimate_messages_tokens(sess["messages"]),
+                            "title": sess["title"],
+                        },
+                    )
+                except Exception:
+                    pass
+            finally:
+                try:
+                    queue.put_nowait(sentinel)
+                except asyncio.QueueFull:
+                    try:
+                        await asyncio.wait_for(queue.put(sentinel), timeout=5.0)
+                    except Exception:
+                        pass
+
+        agent_task = asyncio.create_task(run_agent())
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_SEC)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    yield b": keepalive\n\n"
+                    continue
+                if item is sentinel:
+                    break
+                yield item
+        finally:
+            if not agent_task.done():
+                agent_task.cancel()
+            try:
+                await agent_task
+            except asyncio.CancelledError:
+                pass
+
+    return StreamingResponse(
+        event_stream(),
+        status_code=200,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "close",
+        },
+    )
+
+
+# ==============================================================================
+# Token-Protected /files Browser & Range-Streaming Download Routes
 # ==============================================================================
 def _collect_workspace_files(
     subdir: str = "",
@@ -2210,7 +3556,7 @@ def _collect_workspace_files(
     }
     ws_root = WORKSPACE_DIR.resolve()
     items: List[Dict[str, Any]] = []
-    skip_dirs = {"node_modules", ".git", "__pycache__", ".cache"}
+    skip_dirs = {"node_modules", ".git", "__pycache__", ".cache", ".chat_sessions"}
 
     if recursive:
         for cur_root, dirnames, filenames in os.walk(base_dir):
@@ -2329,23 +3675,21 @@ async def serve_workspace_file(
 
 
 # ==============================================================================
-# OpenAI-Compatible /v1/* Proxy (Fast & -think Aliases)
+# OpenAI-Compatible /v1/* Proxy (Local Qwen4 or OpenRouter Passthrough)
 # ==============================================================================
 @app.get("/v1/models")
 async def list_models(authorization: Optional[str] = Header(default=None)) -> JSONResponse:
     verify_api_auth(authorization)
-    if not RUNTIME["ready"]:
-        raise HTTPException(status_code=503, detail=f"Model still loading: {RUNTIME['phase']}")
     now = int(time.time())
-    return JSONResponse(
-        {
-            "object": "list",
-            "data": [
-                {"id": RUNTIME["served_model"], "object": "model", "created": now, "owned_by": "salad-qwen4"},
-                {"id": RUNTIME["think_model"], "object": "model", "created": now, "owned_by": "salad-qwen4"},
-            ],
-        }
-    )
+    data = []
+    if RUNTIME["local_llm_ready"]:
+        data.append({"id": RUNTIME["served_model"], "object": "model", "created": now, "owned_by": "salad-local"})
+        data.append({"id": RUNTIME["think_model"], "object": "model", "created": now, "owned_by": "salad-local"})
+    if OPENROUTER_API_KEY:
+        data.append({"id": OPENROUTER_DEFAULT_MODEL, "object": "model", "created": now, "owned_by": "openrouter"})
+    if not data:
+        raise HTTPException(status_code=503, detail=f"Model still loading: {RUNTIME['phase']}")
+    return JSONResponse({"object": "list", "data": data})
 
 
 def _prepare_qwen4_payload(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
@@ -2401,22 +3745,25 @@ def _prepare_qwen4_payload(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request, authorization: Optional[str] = Header(default=None)):
     verify_api_auth(authorization)
-    if not RUNTIME["ready"]:
-        raise HTTPException(status_code=503, detail=f"Model still loading: {RUNTIME['phase']}")
-
     raw_body = await request.json()
-    body, use_think = _prepare_qwen4_payload(raw_body)
+    requested_model = str(raw_body.get("model") or _default_chat_model())
+
+    upstream_url, eff_model, up_headers, backend = _resolve_backend(requested_model)
+    if backend == "local":
+        body, use_think = _prepare_qwen4_payload(raw_body)
+    else:
+        body = {**raw_body, "model": eff_model}
+        use_think = False
+
     has_tools = bool(body.get("tools"))
     n_msgs = len(body.get("messages") or [])
     last_role = body["messages"][-1].get("role") if n_msgs else "none"
     req_id = uuid.uuid4().hex[:6]
-
-    upstream_url = f"http://127.0.0.1:{INTERNAL_LLAMA_PORT}/v1/chat/completions"
     stream = bool(body.get("stream", False))
     timeout = httpx.Timeout(connect=10.0, read=UPSTREAM_READ_TIMEOUT, write=30.0, pool=10.0)
 
     log(
-        f"[{req_id}] Turn start (stream={stream}, think={use_think}, "
+        f"[{req_id}] /v1 start (backend={backend}, model={eff_model}, stream={stream}, "
         f"tools={has_tools}, msgs={n_msgs}, last_role={last_role})"
     )
 
@@ -2424,11 +3771,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         t0 = time.time()
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.post(upstream_url, json=body)
-            log(
-                f"[{req_id}] Turn done (non-stream, think={use_think}, tools={has_tools}) "
-                f"http={resp.status_code} elapsed={time.time() - t0:.1f}s"
-            )
+                resp = await client.post(upstream_url, headers=up_headers, json=body)
+            log(f"[{req_id}] /v1 done (non-stream) http={resp.status_code} elapsed={time.time() - t0:.1f}s")
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
@@ -2436,8 +3780,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 headers={"Connection": "close"},
             )
         except Exception as e:
-            log(f"[{req_id}] Non-stream upstream error: {e}")
-            raise HTTPException(status_code=502, detail=f"Upstream llama-server error: {e}")
+            log(f"[{req_id}] Non-stream upstream error: {type(e).__name__}: {e}")
+            raise HTTPException(status_code=502, detail=f"Upstream error ({type(e).__name__}): {e}")
 
     async def iter_upstream():
         client = httpx.AsyncClient(timeout=timeout)
@@ -2451,21 +3795,18 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         async def pump() -> None:
             resp: Optional[httpx.Response] = None
             text_buf = ""
-            saw_content = False
-            saw_reasoning = False
             saw_tool_calls = False
             saw_done = False
             finish_reason = "unknown"
-            loop_tripped = False
             ttft: Optional[float] = None
 
             try:
-                req = client.build_request("POST", upstream_url, json=body)
+                req = client.build_request("POST", upstream_url, headers=up_headers, json=body)
                 resp = await client.send(req, stream=True)
                 if resp.status_code != 200:
                     err_bytes = await resp.aread()
                     err_text = err_bytes.decode("utf-8", errors="replace")[:2000]
-                    log(f"[{req_id}] Upstream llama-server HTTP {resp.status_code}: {err_text}")
+                    log(f"[{req_id}] Upstream HTTP {resp.status_code}: {err_text}")
                     err_payload = {
                         "error": {
                             "message": err_text or f"Upstream HTTP {resp.status_code}",
@@ -2501,13 +3842,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                                             saw_tool_calls = True
                                             if ttft is None:
                                                 ttft = time.time() - t0
-                                        if delta.get("reasoning_content"):
-                                            saw_reasoning = True
-                                            if ttft is None:
-                                                ttft = time.time() - t0
-                                            text_buf = (text_buf + str(delta["reasoning_content"]))[-2000:]
                                         if delta.get("content"):
-                                            saw_content = True
                                             if ttft is None:
                                                 ttft = time.time() - t0
                                             text_buf = (text_buf + str(delta["content"]))[-2000:]
@@ -2517,14 +3852,12 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                         await _enqueue((raw_frame + "\n\n").encode("utf-8"))
 
                         if ENABLE_LOOP_BREAKER and not saw_tool_calls and detect_degenerate_loop(text_buf):
-                            loop_tripped = True
                             finish_reason = "loop_breaker"
-                            log(f"[{req_id}] [LOOP_BREAKER] Degenerate repetition detected; closing stream.")
                             stop_chunk = {
                                 "id": f"chatcmpl-loop-{req_id}",
                                 "object": "chat.completion.chunk",
                                 "created": int(time.time()),
-                                "model": RUNTIME["served_model"],
+                                "model": eff_model,
                                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                             }
                             await _enqueue(f"data: {json.dumps(stop_chunk)}\n\n".encode("utf-8"))
@@ -2541,18 +3874,17 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
 
                 if not saw_done:
                     await _enqueue(b"data: [DONE]\n\n")
-                    saw_done = True
             except asyncio.CancelledError:
                 finish_reason = "client_cancelled"
                 raise
-            except asyncio.TimeoutError:
-                finish_reason = "queue_backpressure_timeout"
-                log(f"[{req_id}] SSE queue backpressure timeout (client stopped reading).")
             except Exception as e:
                 finish_reason = "stream_error"
-                log(f"[{req_id}] Upstream llama-server stream error: {e}")
+                log(f"[{req_id}] Upstream stream error ({type(e).__name__}): {e}")
                 err_payload = {
-                    "error": {"message": f"Upstream llama-server error: {e}", "type": "upstream_error"}
+                    "error": {
+                        "message": f"Upstream error ({type(e).__name__}): {e}",
+                        "type": "upstream_error",
+                    }
                 }
                 try:
                     await _enqueue(f"data: {json.dumps(err_payload)}\n\n".encode("utf-8"))
@@ -2562,10 +3894,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             finally:
                 ttft_s = f"{ttft:.1f}s" if ttft is not None else "none"
                 log(
-                    f"[{req_id}] Turn done (think={use_think}, tools={has_tools}) "
-                    f"finish={finish_reason} ttft={ttft_s} content={saw_content} "
-                    f"reasoning={saw_reasoning} tool_calls={saw_tool_calls} "
-                    f"loop_breaker={loop_tripped} elapsed={time.time() - t0:.1f}s"
+                    f"[{req_id}] /v1 done (backend={backend}, think={use_think}) "
+                    f"finish={finish_reason} ttft={ttft_s} elapsed={time.time() - t0:.1f}s"
                 )
                 if resp is not None:
                     await resp.aclose()
@@ -2577,7 +3907,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                         try:
                             await asyncio.wait_for(queue.put(sentinel), timeout=10.0)
                         except Exception:
-                            log(f"[{req_id}] Queue remained full on close; skipped sentinel.")
+                            pass
 
         pump_task = asyncio.create_task(pump())
         try:
@@ -2616,6 +3946,9 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     )
 
 
+# ==============================================================================
+# Optional MCP JSON-RPC Endpoint (/mcp)
+# ==============================================================================
 async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     if not isinstance(msg, dict):
         return (
@@ -2639,7 +3972,7 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
                 "result": {
                     "protocolVersion": client_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.7.1"},
+                    "serverInfo": {"name": "salad-ai-chat", "version": "3.0.0"},
                 },
             },
             str(uuid.uuid4()),
