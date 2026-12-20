@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Animation Skills + Ricks Clip Skill + /files (v2.6).
+"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Skills + Cloudflare Tunnel + /files (v2.7).
 
 Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), and 48 GB+ GPUs:
 - Targets AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF (v6 + shared rank-8 Repair LoRA)
@@ -16,6 +16,7 @@ Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), a
 - Shared system prerequisites (git, ffmpeg, Node.js 22 LTS, Chromium/Playwright + GL/EGL/libass libs)
 - Async background job MCP tools (`start_job`, `check_job`, `stop_job`, `list_jobs`) to bypass 100s Gateway timeout
 - Token-protected `/files` & `/files/{path}` MP4/PNG download & Safari Range-streaming routes + `get_download_url` & `list_skills`
+- Built-in Cloudflare Tunnel (`cloudflared`) supervisor: zero-config Quick Tunnel (`trycloudflare.com`) or Named Tunnel (`CLOUDFLARE_TUNNEL_TOKEN`)
 """
 
 import asyncio
@@ -24,6 +25,8 @@ import html as html_lib
 import json
 import mimetypes
 import os
+import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -115,6 +118,12 @@ RICKS_DIR = Path(os.getenv("RICKS_DIR", "/workspace/ricks-clip-skill"))
 BLENDER_VERSION = os.getenv("BLENDER_VERSION", "5.2.6").strip()
 BLENDER_URL = os.getenv("BLENDER_URL", "").strip()
 
+# Cloudflare Tunnel (bypasses SaladCloud Gateway socket resets / errno 54)
+ENABLE_CLOUDFLARED = env_bool("ENABLE_CLOUDFLARED", True)
+CLOUDFLARE_TUNNEL_TOKEN = os.getenv("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
+CLOUDFLARED_PROTOCOL = os.getenv("CLOUDFLARED_PROTOCOL", "http2").strip().lower()
+CLOUDFLARED_BIN_URL = os.getenv("CLOUDFLARED_BIN_URL", "").strip()
+
 THINK_HARD_BUDGET = max(0, int(os.getenv("THINK_HARD_BUDGET", "1024")))
 SSE_KEEPALIVE_SEC = env_float(("KEEPALIVE_INTERVAL", "SSE_KEEPALIVE_SEC"), 10.0)
 SSE_QUEUE_MAXSIZE = max(64, int(os.getenv("SSE_QUEUE_MAXSIZE", "512")))
@@ -142,10 +151,12 @@ MODEL_CACHE_DIR = Path(os.getenv("MODEL_CACHE_DIR", "/tmp/models"))
 WORKSPACE_DIR = Path(os.getenv("WORKSPACE_DIR", "/workspace"))
 JOBS_DIR = Path(os.getenv("JOBS_DIR", "/tmp/jobs"))
 LLAMA_LOG_PATH = Path("/tmp/llama_server.log")
+CLOUDFLARED_LOG_PATH = Path("/tmp/cloudflared.log")
 
 SYS_INSTALL_LOCK = threading.Lock()
 JOBS_LOCK = threading.Lock()
 JOBS: Dict[str, Dict[str, Any]] = {}
+TUNNEL_STOP_EVENT = threading.Event()
 
 RUNTIME: Dict[str, Any] = {
     "ready": False,
@@ -178,6 +189,13 @@ RUNTIME: Dict[str, Any] = {
     "detected_base_url": PUBLIC_BASE_URL,
     "served_model": MODEL_ALIAS,
     "think_model": THINK_ALIAS,
+    "tunnel_enabled": ENABLE_CLOUDFLARED,
+    "tunnel_mode": ("named" if CLOUDFLARE_TUNNEL_TOKEN else "quick") if ENABLE_CLOUDFLARED else "disabled",
+    "tunnel_ready": False,
+    "tunnel_phase": "disabled" if not ENABLE_CLOUDFLARED else "pending",
+    "tunnel_url": PUBLIC_BASE_URL if (ENABLE_CLOUDFLARED and CLOUDFLARE_TUNNEL_TOKEN and PUBLIC_BASE_URL) else None,
+    "tunnel_error": None,
+    "tunnel_proc": None,
     "llama_proc": None,
     "llama_log_fh": None,
 }
@@ -343,7 +361,7 @@ def trigger_salad_reallocate(reason: str) -> bool:
 # ==============================================================================
 def fetch_hf_repo_files(repo_id: str) -> List[str]:
     api_url = f"https://huggingface.co/api/models/{repo_id}"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.6"})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.7"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         meta = json.loads(resp.read().decode("utf-8"))
     return [s["rfilename"] for s in meta.get("siblings", []) if s.get("rfilename")]
@@ -428,7 +446,7 @@ def download_hf_file(
     total_bytes = 0
     try:
         head_req = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.6"}
+            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.7"}
         )
         with urllib.request.urlopen(head_req, timeout=20) as hresp:
             total_bytes = int(hresp.headers.get("Content-Length", "0"))
@@ -440,7 +458,7 @@ def download_hf_file(
         return dest
 
     set_phase(f"Downloading {dest.name} ({total_bytes / 1e9:.2f} GB)...")
-    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.6"})
+    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.7"})
     start_ts = time.time()
     last_log_ts = start_ts
     downloaded = 0
@@ -550,7 +568,7 @@ def _install_blender_52() -> str:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.6"},
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.7"},
             )
             with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out:
                 if getattr(resp, "status", 200) != 200:
@@ -860,6 +878,187 @@ def run_cloakbrowser_fetch(url: str, wait_ms: int = 1500) -> Tuple[str, bool]:
             browser.close()
     except Exception as e:
         return f"[error] CloakBrowser failed: {e}", True
+
+
+# ==============================================================================
+# Cloudflare Tunnel (cloudflared) — Zero-Config Quick Tunnel or Named Tunnel
+# ==============================================================================
+TRYCLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+
+
+def _cloudflared_download_url() -> str:
+    if CLOUDFLARED_BIN_URL:
+        return CLOUDFLARED_BIN_URL
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+    return f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch}"
+
+
+def _ensure_cloudflared_bin() -> str:
+    existing = shutil.which("cloudflared")
+    if existing and os.access(existing, os.X_OK):
+        return existing
+    target = Path("/usr/local/bin/cloudflared")
+    if target.is_file() and os.access(target, os.X_OK):
+        return str(target)
+
+    url = _cloudflared_download_url()
+    part = Path("/tmp/cloudflared.part")
+    RUNTIME["tunnel_phase"] = "downloading_binary"
+    log(f"cloudflared: downloading binary from {url} ...")
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.7"},
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp, open(part, "wb") as out:
+        if getattr(resp, "status", 200) != 200:
+            raise RuntimeError(f"HTTP {resp.status} downloading cloudflared")
+        shutil.copyfileobj(resp, out, length=2 * 1024 * 1024)
+
+    size = part.stat().st_size
+    if size < 5_000_000:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"Downloaded cloudflared binary too small ({size} bytes)")
+
+    os.chmod(part, 0o755)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(part), str(target))
+    ver = _cmd_first_line([str(target), "--version"]) or "unknown"
+    log(f"cloudflared: installed at {target} ({ver})")
+    return str(target)
+
+
+def _build_cloudflared_cmd(cf_bin: str) -> List[str]:
+    cmd = [cf_bin, "tunnel", "--no-autoupdate"]
+    if CLOUDFLARED_PROTOCOL in ("http2", "quic", "auto"):
+        cmd.extend(["--protocol", CLOUDFLARED_PROTOCOL])
+    if CLOUDFLARE_TUNNEL_TOKEN:
+        cmd.extend(["run", "--token", CLOUDFLARE_TUNNEL_TOKEN])
+    else:
+        cmd.extend(["--url", f"http://127.0.0.1:{PORT}"])
+    return cmd
+
+
+def stop_cloudflared() -> None:
+    TUNNEL_STOP_EVENT.set()
+    proc = RUNTIME.get("tunnel_proc")
+    if proc and proc.poll() is None:
+        _kill_proc_group(proc)
+    RUNTIME["tunnel_proc"] = None
+    RUNTIME["tunnel_ready"] = False
+    if ENABLE_CLOUDFLARED:
+        RUNTIME["tunnel_phase"] = "stopped"
+
+
+def run_cloudflared_supervisor() -> None:
+    if not ENABLE_CLOUDFLARED:
+        RUNTIME["tunnel_phase"] = "disabled"
+        return
+
+    # Brief pause so Uvicorn binds PORT before tunnel accepts ingress
+    if TUNNEL_STOP_EVENT.wait(1.5):
+        return
+
+    backoff = 5.0
+    while not TUNNEL_STOP_EVENT.is_set():
+        proc: Optional[subprocess.Popen] = None
+        try:
+            cf_bin = _ensure_cloudflared_bin()
+            cmd = _build_cloudflared_cmd(cf_bin)
+            mode = "named" if CLOUDFLARE_TUNNEL_TOKEN else "quick"
+            RUNTIME["tunnel_mode"] = mode
+            RUNTIME["tunnel_error"] = None
+            RUNTIME["tunnel_ready"] = False
+            if mode == "quick":
+                RUNTIME["tunnel_url"] = None
+            RUNTIME["tunnel_phase"] = "connecting"
+
+            log(
+                f"cloudflared: starting {mode} tunnel (protocol={CLOUDFLARED_PROTOCOL}, "
+                f"origin=http://127.0.0.1:{PORT})..."
+            )
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            RUNTIME["tunnel_proc"] = proc
+
+            last_err_line = ""
+            with open(CLOUDFLARED_LOG_PATH, "a", encoding="utf-8", buffering=1) as log_fh:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    try:
+                        log_fh.write(line + "\n")
+                    except Exception:
+                        pass
+
+                    low = line.lower()
+                    if "err" in low or "fail" in low:
+                        last_err_line = line[:300]
+
+                    if mode == "quick" and not RUNTIME["tunnel_url"]:
+                        m = TRYCLOUDFLARE_URL_RE.search(line)
+                        if m:
+                            t_url = m.group(0).rstrip("/")
+                            RUNTIME["tunnel_url"] = t_url
+                            RUNTIME["tunnel_ready"] = True
+                            RUNTIME["tunnel_phase"] = "ready"
+                            backoff = 5.0
+                            log(
+                                "\n"
+                                "================================================================\n"
+                                f"CLOUDFLARED_URL={t_url}\n"
+                                f"  Kelivo Base URL : {t_url}/v1\n"
+                                f"  Kelivo MCP URL  : {t_url}/mcp\n"
+                                f"  Health Check    : {t_url}/health\n"
+                                f"  Safari Files    : {t_url}/files?html=1&ext=.mp4,.png&token=<MCP_TOKEN>\n"
+                                "  Note: Quick Tunnels do not officially support SSE; if streaming\n"
+                                "  buffers in Kelivo, toggle Stream OFF or set CLOUDFLARE_TUNNEL_TOKEN.\n"
+                                "================================================================"
+                            )
+                    elif mode == "named" and not RUNTIME["tunnel_ready"]:
+                        if "registered tunnel connection" in low:
+                            RUNTIME["tunnel_ready"] = True
+                            RUNTIME["tunnel_phase"] = "ready"
+                            backoff = 5.0
+                            if PUBLIC_BASE_URL:
+                                RUNTIME["tunnel_url"] = PUBLIC_BASE_URL
+                            log(
+                                "cloudflared: named tunnel CONNECTED"
+                                + (f" ({PUBLIC_BASE_URL})" if PUBLIC_BASE_URL else "")
+                            )
+
+            rc = proc.wait(timeout=5)
+            RUNTIME["tunnel_proc"] = None
+            RUNTIME["tunnel_ready"] = False
+            if TUNNEL_STOP_EVENT.is_set():
+                break
+            RUNTIME["tunnel_phase"] = "restarting"
+            RUNTIME["tunnel_error"] = last_err_line or f"cloudflared exited with code {rc}"
+            log(
+                f"cloudflared: exited (rc={rc}): {RUNTIME['tunnel_error']} — "
+                f"restarting in {backoff:.0f}s..."
+            )
+        except Exception as e:
+            RUNTIME["tunnel_ready"] = False
+            RUNTIME["tunnel_phase"] = "restarting"
+            RUNTIME["tunnel_error"] = str(e)
+            log(f"cloudflared: error ({e}) — retrying in {backoff:.0f}s...")
+            if proc and proc.poll() is None:
+                _kill_proc_group(proc)
+            RUNTIME["tunnel_proc"] = None
+
+        if TUNNEL_STOP_EVENT.wait(backoff):
+            break
+        backoff = min(backoff * 1.5, 30.0)
 
 
 # ==============================================================================
@@ -1310,7 +1509,7 @@ def _build_file_download_url(rel_posix: str, download: bool = False) -> str:
     if file_tok:
         params.append("token=" + urllib.parse.quote(file_tok, safe=""))
     qs = ("?" + "&".join(params)) if params else ""
-    base = (PUBLIC_BASE_URL or RUNTIME.get("detected_base_url") or "").rstrip("/")
+    base = (PUBLIC_BASE_URL or RUNTIME.get("detected_base_url") or RUNTIME.get("tunnel_url") or "").rstrip("/")
     return f"{base}/files/{quoted}{qs}"
 
 
@@ -1783,17 +1982,21 @@ def detect_degenerate_loop(buffer: str) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config v2.6-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
+        f"Config v2.7-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
         f"queue_maxsize={SSE_QUEUE_MAXSIZE} | keepalive={SSE_KEEPALIVE_SEC:.1f}s | "
         f"uvicorn_keepalive={UVICORN_KEEPALIVE_SEC}s | read_timeout={UPSTREAM_READ_TIMEOUT:.0f}s | "
         f"mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | repair_lora={USE_REPAIR_LORA} | mtp={ENABLE_MTP} | "
         f"loop_breaker={ENABLE_LOOP_BREAKER} | loopguard={USE_LOOPGUARD_TEMPLATE} | "
         f"think_budget={THINK_HARD_BUDGET} | cloakbrowser={USE_CLOAKBROWSER} | "
         f"anim_skills={INSTALL_ANIMATION_SKILLS} (voice={ANIMATION_SKILLS_VOICE}) | "
-        f"ricks_skill={INSTALL_RICKS_SKILL} (blender={BLENDER_VERSION})"
+        f"ricks_skill={INSTALL_RICKS_SKILL} (blender={BLENDER_VERSION}) | "
+        f"cloudflared={ENABLE_CLOUDFLARED} (mode={RUNTIME['tunnel_mode']}, proto={CLOUDFLARED_PROTOCOL})"
     )
     threading.Thread(target=bootstrap_worker, daemon=True).start()
+    if ENABLE_CLOUDFLARED:
+        threading.Thread(target=run_cloudflared_supervisor, daemon=True).start()
     yield
+    stop_cloudflared()
     stop_all_jobs()
     stop_llama_server()
 
@@ -1859,7 +2062,7 @@ async def root() -> JSONResponse:
     return JSONResponse(
         {
             "service": "salad-qwen4-mcp",
-            "version": "2.6.0",
+            "version": "2.7.0",
             "ready": RUNTIME["ready"],
             "phase": RUNTIME["phase"],
             "hf_repo": HF_REPO,
@@ -1885,6 +2088,11 @@ async def root() -> JSONResponse:
             "node_version": RUNTIME["node_version"],
             "ffmpeg_ready": RUNTIME["ffmpeg_ready"],
             "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
+            "tunnel_mode": RUNTIME["tunnel_mode"],
+            "tunnel_ready": RUNTIME["tunnel_ready"],
+            "tunnel_phase": RUNTIME["tunnel_phase"],
+            "tunnel_url": RUNTIME["tunnel_url"],
+            "tunnel_error": RUNTIME["tunnel_error"],
             "model": RUNTIME["served_model"],
             "think_model": RUNTIME["think_model"],
             "ctx": RUNTIME["chosen_ctx"],
@@ -1908,6 +2116,10 @@ async def health() -> JSONResponse:
                 "gpu_profile": RUNTIME["gpu_profile"],
                 "anim_skills_phase": RUNTIME["anim_skills_phase"],
                 "ricks_phase": RUNTIME["ricks_phase"],
+                "tunnel_mode": RUNTIME["tunnel_mode"],
+                "tunnel_ready": RUNTIME["tunnel_ready"],
+                "tunnel_phase": RUNTIME["tunnel_phase"],
+                "tunnel_url": RUNTIME["tunnel_url"],
                 "error": RUNTIME["error"],
             },
         )
@@ -1915,7 +2127,7 @@ async def health() -> JSONResponse:
         status_code=200,
         content={
             "status": "ok",
-            "version": "2.6.0",
+            "version": "2.7.0",
             "hf_repo": HF_REPO,
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
@@ -1937,6 +2149,11 @@ async def health() -> JSONResponse:
             "node_version": RUNTIME["node_version"],
             "ffmpeg_ready": RUNTIME["ffmpeg_ready"],
             "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
+            "tunnel_mode": RUNTIME["tunnel_mode"],
+            "tunnel_ready": RUNTIME["tunnel_ready"],
+            "tunnel_phase": RUNTIME["tunnel_phase"],
+            "tunnel_url": RUNTIME["tunnel_url"],
+            "tunnel_error": RUNTIME["tunnel_error"],
         },
     )
 
@@ -2397,7 +2614,7 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
                 "result": {
                     "protocolVersion": client_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.6.0"},
+                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.7.0"},
                 },
             },
             str(uuid.uuid4()),
