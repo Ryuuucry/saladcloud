@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agy_salad_server.py — Google Antigravity Remote Control + Blender 5.2 + VoiceStudio + Animation Skills + /files (v1.1).
+"""agy_salad_server.py — Google Antigravity Remote Control + Blender 5.2 + VoiceStudio + Animation Skills + /files (v1.1.1).
 
 Standalone SaladCloud container server for using Google Antigravity (`agy`) with your own
 Google Antigravity account/tokens on a SaladCloud GPU (no local LLM / no 28 GB GGUF download):
@@ -155,7 +155,7 @@ TRYCLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.
 
 RUNTIME: Dict[str, Any] = {
     "service": "salad-antigravity",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "phase": "initializing",
     "gpu_name": None,
     "vram_free_mib": 0,
@@ -975,7 +975,7 @@ def _install_blender_52() -> str:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.1"},
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.1.1"},
             )
             with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out:
                 if getattr(resp, "status", 200) != 200:
@@ -1256,7 +1256,7 @@ def _ensure_cloudflared_bin() -> str:
     part = Path("/tmp/cloudflared.part")
     RUNTIME["tunnel_phase"] = "downloading_binary"
     req = urllib.request.Request(
-        url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.1"}
+        url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.1.1"}
     )
     with urllib.request.urlopen(req, timeout=90) as resp, open(part, "wb") as out:
         shutil.copyfileobj(resp, out, length=2 * 1024 * 1024)
@@ -1575,7 +1575,7 @@ def _render_agy_dashboard(token_val: str) -> str:
 </style>
 </head>
 <body>
-  <h1>SaladCloud × Google Antigravity <span style="font-size:12px;color:#8b949e">v1.1</span></h1>
+  <h1>SaladCloud × Google Antigravity <span style="font-size:12px;color:#8b949e">v1.1.1</span></h1>
 
   <div class="card">
     <h2>System & Skill Readiness</h2>
@@ -1638,7 +1638,11 @@ async function api(path, body) {{
     ? {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify(body) }}
     : {{ method: "GET" }};
   const r = await fetch(path + qs, opts);
-  return await r.json();
+  const txt = await r.text();
+  if (!r.ok) {{
+    throw new Error(`HTTP ${{r.status}}: ${{txt.slice(0, 160)}}`);
+  }}
+  return JSON.parse(txt);
 }}
 
 function pill(label, state, text) {{
@@ -1680,7 +1684,7 @@ async function refresh() {{
     const errBox = document.getElementById("errBox");
     if (errs.length > 0) {{
       errBox.style.display = "block";
-      document.getElementById("errLog").textContent = errs.join("\n\n");
+      document.getElementById("errLog").textContent = errs.join("\\n\\n");
     }} else {{
       errBox.style.display = "none";
     }}
@@ -1694,6 +1698,10 @@ async function refresh() {{
     }}
   }} catch (e) {{
     console.error(e);
+    const grid = document.getElementById("statusGrid");
+    if (grid) {{
+      grid.innerHTML = pill("Status Error", "err", String(e && e.message ? e.message : e));
+    }}
   }}
 }}
 
@@ -1763,7 +1771,7 @@ setInterval(refresh, 3000);
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config agy_salad_server v1.1.0 | device={AGY_DEVICE_NAME} | "
+        f"Config agy_salad_server v1.1.1 | device={AGY_DEVICE_NAME} | "
         f"voicestudio={INSTALL_VOICESTUDIO} (port={VOICESTUDIO_PORT}) | "
         f"anim_skills={INSTALL_ANIMATION_SKILLS} (voice={ANIMATION_SKILLS_VOICE}) | "
         f"ricks_skill={INSTALL_RICKS_SKILL} (blender={BLENDER_VERSION}) | "
@@ -1789,7 +1797,7 @@ async def root():
 
 
 @app.get("/health")
-async def health() -> JSONResponse:
+def health() -> JSONResponse:
     refresh_hw_stats()
     return JSONResponse(
         status_code=200,
@@ -1844,7 +1852,7 @@ async def agy_dashboard(
 
 
 @app.get("/api/status")
-async def api_status(
+def api_status(
     token: Optional[str] = Query(default=None),
     authorization: Optional[str] = Header(default=None),
 ) -> JSONResponse:
