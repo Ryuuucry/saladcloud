@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Animation Skills + Ricks Clip Skill + /files (v2.5).
+"""salad_server.py — AtomicChat Qwen4-35B-A3B Uncensored (GSQ/RCO) + MCP + Animation Skills + Ricks Clip Skill + /files (v2.6).
 
 Ready-to-paste SaladCloud gateway for RTX 5090 (32 GB), RTX 3090/4090 (24 GB), and 48 GB+ GPUs:
 - Targets AtomicChat/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF (v6 + shared rank-8 Repair LoRA)
@@ -343,7 +343,7 @@ def trigger_salad_reallocate(reason: str) -> bool:
 # ==============================================================================
 def fetch_hf_repo_files(repo_id: str) -> List[str]:
     api_url = f"https://huggingface.co/api/models/{repo_id}"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.5"})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "salad-qwen4-server/2.6"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         meta = json.loads(resp.read().decode("utf-8"))
     return [s["rfilename"] for s in meta.get("siblings", []) if s.get("rfilename")]
@@ -428,7 +428,7 @@ def download_hf_file(
     total_bytes = 0
     try:
         head_req = urllib.request.Request(
-            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.5"}
+            url, method="HEAD", headers={"User-Agent": "salad-qwen4-server/2.6"}
         )
         with urllib.request.urlopen(head_req, timeout=20) as hresp:
             total_bytes = int(hresp.headers.get("Content-Length", "0"))
@@ -440,7 +440,7 @@ def download_hf_file(
         return dest
 
     set_phase(f"Downloading {dest.name} ({total_bytes / 1e9:.2f} GB)...")
-    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.5"})
+    req = urllib.request.Request(url, headers={"User-Agent": "salad-qwen4-server/2.6"})
     start_ts = time.time()
     last_log_ts = start_ts
     downloaded = 0
@@ -550,7 +550,7 @@ def _install_blender_52() -> str:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.5"},
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-qwen4-server/2.6"},
             )
             with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out:
                 if getattr(resp, "status", 200) != 200:
@@ -1783,7 +1783,7 @@ def detect_degenerate_loop(buffer: str) -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config v2.5-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
+        f"Config v2.6-qwen4: repo={HF_REPO} | variant={RAW_VARIANT} | alias={MODEL_ALIAS} | "
         f"queue_maxsize={SSE_QUEUE_MAXSIZE} | keepalive={SSE_KEEPALIVE_SEC:.1f}s | "
         f"uvicorn_keepalive={UVICORN_KEEPALIVE_SEC}s | read_timeout={UPSTREAM_READ_TIMEOUT:.0f}s | "
         f"mcp_max_chars={MCP_MAX_OUTPUT_CHARS} | repair_lora={USE_REPAIR_LORA} | mtp={ENABLE_MTP} | "
@@ -1859,7 +1859,7 @@ async def root() -> JSONResponse:
     return JSONResponse(
         {
             "service": "salad-qwen4-mcp",
-            "version": "2.5.0",
+            "version": "2.6.0",
             "ready": RUNTIME["ready"],
             "phase": RUNTIME["phase"],
             "hf_repo": HF_REPO,
@@ -1915,7 +1915,7 @@ async def health() -> JSONResponse:
         status_code=200,
         content={
             "status": "ok",
-            "version": "2.5.0",
+            "version": "2.6.0",
             "hf_repo": HF_REPO,
             "gpu_profile": RUNTIME["gpu_profile"],
             "gpu_name": RUNTIME["gpu_name"],
@@ -2191,6 +2191,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
                 content=resp.content,
                 status_code=resp.status_code,
                 media_type=resp.headers.get("content-type", "application/json"),
+                headers={"Connection": "close"},
             )
         except Exception as e:
             log(f"[{req_id}] Non-stream upstream error: {e}")
@@ -2368,6 +2369,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
+            "Connection": "close",
         },
     )
 
@@ -2395,7 +2397,7 @@ async def _handle_jsonrpc(msg: Any) -> Tuple[Optional[Dict[str, Any]], Optional[
                 "result": {
                     "protocolVersion": client_ver,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.5.0"},
+                    "serverInfo": {"name": "salad-qwen4-mcp", "version": "2.6.0"},
                 },
             },
             str(uuid.uuid4()),
@@ -2474,7 +2476,7 @@ async def mcp_post(
             content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
         )
 
-    headers: Dict[str, str] = {}
+    headers: Dict[str, str] = {"Connection": "close"}
     if isinstance(payload, list):
         responses = []
         for item in payload:
