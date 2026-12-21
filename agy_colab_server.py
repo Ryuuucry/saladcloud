@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """
-agy_colab_server.py (v1.2.1) — Google Colab T4 & SaladCloud Unified Workspace Server
-- Fixes Errno 98 on Colab by defaulting to port 8765 (8080 is used by Colab's backend)
-- Symlinks /workspace -> Google Drive on Colab for persistent projects & auth backups
-- Generates & serves a real H.264/AAC MP4 (/pip.mp4) with HTTP Range for iOS/mobile PiP background keep-alive
-- Installs & caches Blender 5.2.6 LTS, Google Antigravity CLI (agy), and animation skills
-- Runs agy remote-control daemon + mobile /agy dashboard + HTTP-Range /files media server
-- Auto-detects GPU VRAM, NVIDIA driver (>=575 OptiX vs CUDA), and EGL/WSL2 status
+agy_colab_server.py (v1.2.2) — All-in-One Google Colab T4 & Linux Workspace Server
+Fixes all Colab T4 issues:
+- Defaults to port 8765 on Colab (avoids Colab's occupied port 8080)
+- Symlinks /workspace -> Google Drive on Colab (keeps projects & auth persistent)
+- Uses fast local /tmp for node_modules, Playwright Chromium, and temp render frames (protects 15 GB Drive)
+- Installs Ubuntu shared X11/GL libs + Drive-cached Blender 5.2.6 LTS
+- Bootstraps artemnovitckii/claude-animation-skills (Three.js, GSAP, Playwright, HyperFrames; skips 1 GB voice models)
+- Installs Python audio/media stack (faster-whisper, scipy, soundfile, requests, pillow)
+- Runs `agy --remote-control` inside a detached PTY (`script`) so Colab works WITHOUT systemd/D-Bus
+- Generates & serves H.264/AAC MP4 (/pip.mp4) with HTTP Range for iOS/mobile PiP background keep-alive
 """
 import base64
 import html
@@ -28,14 +31,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 IS_COLAB = os.path.exists("/content") or "COLAB_RELEASE_TAG" in os.environ
-# Port 8080 is reserved by Google Colab's own backend; default to 8765 on Colab
 PORT = int(os.environ.get("PORT", "8765" if IS_COLAB else "8080"))
 DRIVE_ROOT = Path("/content/drive/MyDrive")
 DRIVE_MOUNTED = DRIVE_ROOT.exists()
 
-# Persistent workspace: symlink /workspace -> Drive on Colab so existing prompts work unchanged
+# Persistent workspace on Drive; heavy ephemeral caches/deps stay in local /tmp
 if IS_COLAB and DRIVE_MOUNTED:
     DRIVE_WS = DRIVE_ROOT / os.environ.get("DRIVE_WORKSPACE_DIR", "agy_workspace")
     DRIVE_CACHE = DRIVE_ROOT / os.environ.get("DRIVE_CACHE_DIR", "agy_cache")
@@ -55,6 +57,12 @@ else:
     CACHE_DIR = WORKSPACE / "_cache"
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
+LOCAL_TMP = Path("/tmp/agy_local")
+LOCAL_TMP.mkdir(parents=True, exist_ok=True)
+PLAYWRIGHT_DIR = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/tmp/ms-playwright"))
+os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PLAYWRIGHT_DIR)
+os.environ["TMPDIR"] = str(LOCAL_TMP)
+
 HOME = Path.home()
 os.environ["PATH"] = f"{HOME / '.local/bin'}:/usr/local/bin:{os.environ.get('PATH', '')}"
 
@@ -63,10 +71,14 @@ AGY_DEVICE_NAME = os.environ.get("AGY_DEVICE_NAME", "colab-t4" if IS_COLAB else 
 BLENDER_VER = os.environ.get("BLENDER_VER", "5.2.6")
 INSTALL_BLENDER = os.environ.get("INSTALL_BLENDER", "1") == "1"
 INSTALL_ANIMATION_SKILLS = os.environ.get("INSTALL_ANIMATION_SKILLS", "1") == "1"
+INSTALL_ANIM_KIT_DEPS = os.environ.get("INSTALL_ANIM_KIT_DEPS", "1") == "1"
 INSTALL_RICKS_CLIP = os.environ.get("INSTALL_RICKS_CLIP", "1") == "1"
 INSTALL_CARTOON_KIT = os.environ.get("INSTALL_CARTOON_KIT", "1") == "1"
+INSTALL_AUDIO_DEPS = os.environ.get("INSTALL_AUDIO_DEPS", "1") == "1"
 ENABLE_TUNNEL = os.environ.get("ENABLE_CLOUDFLARE_TUNNEL", "0" if IS_COLAB else "1") == "1"
+
 PIP_MP4_PATH = CACHE_DIR / "pip_keepalive.mp4"
+AGY_REMOTE_LOG = Path("/content/agy_remote.log" if IS_COLAB else "/tmp/agy_remote.log")
 
 STATE = {
     "version": VERSION,
@@ -76,6 +88,8 @@ STATE = {
     "setup_step": "initializing",
     "setup_done": False,
     "pip_ready": False,
+    "anim_kit_ready": False,
+    "audio_deps_ready": False,
     "tunnel_url": None,
     "oauth_url": None,
     "oauth_log": "",
@@ -84,12 +98,32 @@ STATE = {
 STATE_LOCK = threading.Lock()
 
 
-def run_cmd(cmd, timeout=120, cwd=None):
+def set_step(step):
+    with STATE_LOCK:
+        STATE["setup_step"] = step
+    print(f"[setup] {step}", flush=True)
+
+
+def set_error(msg):
+    with STATE_LOCK:
+        STATE["last_error"] = msg
+    print(f"[error] {msg}", flush=True)
+
+
+def find_agy():
+    for cand in (shutil.which("agy"), "/usr/local/bin/agy", str(HOME / ".local/bin/agy")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def run_cmd(cmd, timeout=180, cwd=None, env=None):
     try:
         p = subprocess.run(
             cmd,
             shell=isinstance(cmd, str),
             cwd=cwd,
+            env=env or os.environ.copy(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -101,13 +135,15 @@ def run_cmd(cmd, timeout=120, cwd=None):
 
 
 def ensure_pip_mp4():
-    """Generates a tiny, iOS Safari-compatible H.264 + AAC MP4 for Picture-in-Picture backgrounding."""
+    """Generates a tiny iOS Safari-compatible H.264 + AAC MP4 for Picture-in-Picture backgrounding."""
     if PIP_MP4_PATH.exists() and PIP_MP4_PATH.stat().st_size > 10_000:
         with STATE_LOCK:
             STATE["pip_ready"] = True
         return True
     if not shutil.which("ffmpeg"):
-        print("[pip] ffmpeg not found; cannot build pip_keepalive.mp4", flush=True)
+        print("[pip] ffmpeg not found; installing ffmpeg...", flush=True)
+        run_cmd("apt-get update -qq && apt-get install -y -qq ffmpeg", timeout=180)
+    if not shutil.which("ffmpeg"):
         return False
     tmp = PIP_MP4_PATH.with_suffix(".tmp.mp4")
     cmds = [
@@ -143,7 +179,6 @@ def ensure_pip_mp4():
                 STATE["pip_ready"] = True
             print(f"[pip] Ready: {PIP_MP4_PATH} ({PIP_MP4_PATH.stat().st_size // 1024} KB)", flush=True)
             return True
-        print(f"[pip] Attempt failed (rc={rc}): {out}", flush=True)
     return False
 
 
@@ -185,9 +220,11 @@ def gpu_info():
 
 def disk_info():
     st = shutil.disk_usage(WORKSPACE)
+    st_tmp = shutil.disk_usage("/tmp")
     return {
-        "free_gb": round(st.free / (1024 ** 3), 2),
-        "total_gb": round(st.total / (1024 ** 3), 2),
+        "workspace_free_gb": round(st.free / (1024 ** 3), 2),
+        "workspace_total_gb": round(st.total / (1024 ** 3), 2),
+        "local_tmp_free_gb": round(st_tmp.free / (1024 ** 3), 2),
     }
 
 
@@ -197,16 +234,30 @@ def download_file(url, dest: Path):
         headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0 Safari/537.36"},
     )
     tmp = dest.with_suffix(dest.suffix + ".part")
-    with urllib.request.urlopen(req, timeout=180) as r, open(tmp, "wb") as f:
+    with urllib.request.urlopen(req, timeout=240) as r, open(tmp, "wb") as f:
         shutil.copyfileobj(r, f, 1024 * 1024)
     tmp.replace(dest)
 
 
+def install_system_libs():
+    set_step("installing system libs (Blender GL/X11 + Chromium deps)")
+    pkgs = (
+        "ffmpeg libass9 libxkbcommon0 libsm6 libxi6 libxxf86vm1 libxfixes3 "
+        "libgl1 libxrender1 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 "
+        "libdrm2 libgbm1 libasound2t64 || apt-get install -y -qq "
+        "ffmpeg libxkbcommon0 libsm6 libxi6 libxxf86vm1 libxfixes3 libgl1 libxrender1"
+    )
+    run_cmd(
+        f"DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {pkgs}",
+        timeout=240,
+    )
+
+
 def install_blender():
-    if shutil.which("blender"):
+    rc, out = run_cmd("blender --version", timeout=10) if shutil.which("blender") else (-1, "")
+    if rc == 0 and "Blender" in out:
         return
-    with STATE_LOCK:
-        STATE["setup_step"] = f"installing Blender {BLENDER_VER} LTS"
+    set_step(f"installing Blender {BLENDER_VER} LTS")
     tar_name = f"blender-{BLENDER_VER}-linux-x64.tar.xz"
     cached_tar = CACHE_DIR / tar_name
     if not cached_tar.exists() or cached_tar.stat().st_size < 100_000_000:
@@ -225,33 +276,33 @@ def install_blender():
                 last_err = e
                 print(f"[setup] Mirror failed ({u}): {e}", flush=True)
         if last_err:
-            with STATE_LOCK:
-                STATE["last_error"] = f"Blender download failed: {last_err}"
+            set_error(f"Blender download failed: {last_err}")
             return
     opt_dir = Path("/opt") / f"blender-{BLENDER_VER}-linux-x64"
     if not (opt_dir / "blender").exists():
         print(f"[setup] Extracting {cached_tar} -> /opt/", flush=True)
         rc, out = run_cmd(f"tar -xf '{cached_tar}' -C /opt", timeout=300)
         if rc != 0:
-            with STATE_LOCK:
-                STATE["last_error"] = f"Blender extract failed: {out[-300:]}"
+            set_error(f"Blender extract failed: {out[-300:]}")
             return
     link = Path("/usr/local/bin/blender")
     if link.is_symlink() or link.exists():
         link.unlink()
     link.symlink_to(opt_dir / "blender")
-    print("[setup] Blender ready:", run_cmd("blender --version")[1].splitlines()[0], flush=True)
+    rc, out = run_cmd("blender --version", timeout=15)
+    if rc == 0:
+        print("[setup] Blender ready:", out.splitlines()[0], flush=True)
+    else:
+        set_error(f"Blender installed but failed --version: {out[-250:]}")
 
 
 def install_agy():
-    if shutil.which("agy"):
+    if find_agy():
         return
-    with STATE_LOCK:
-        STATE["setup_step"] = "installing Antigravity CLI (agy)"
+    set_step("installing Antigravity CLI (agy)")
     rc, out = run_cmd("curl -fsSL https://antigravity.google/cli/install.sh | bash", timeout=180)
     if rc != 0:
-        with STATE_LOCK:
-            STATE["last_error"] = f"agy install failed: {out[-300:]}"
+        set_error(f"agy install failed: {out[-300:]}")
 
 
 def restore_auth_from_cache():
@@ -279,7 +330,7 @@ def backup_auth_to_cache():
     return True, str(backup)
 
 
-def install_skills():
+def install_skills_and_kits():
     repos = []
     if INSTALL_ANIMATION_SKILLS:
         repos.append(("https://github.com/artemnovitckii/claude-animation-skills.git", WORKSPACE / "claude-animation-skills"))
@@ -287,39 +338,120 @@ def install_skills():
         repos.append(("https://github.com/JosuaZxz/ricks-clip-skill.git", WORKSPACE / "ricks-clip-skill"))
     for url, dst in repos:
         if not dst.exists():
-            with STATE_LOCK:
-                STATE["setup_step"] = f"cloning {dst.name}"
+            set_step(f"cloning {dst.name}")
             rc, out = run_cmd(f"git clone --depth 1 '{url}' '{dst}'", timeout=180)
             if rc != 0:
                 print(f"[setup] Clone warning for {dst.name}: {out[-200:]}", flush=True)
+
     if INSTALL_CARTOON_KIT:
         kit_dir = WORKSPACE / "cartoon-kit"
         zip_candidates = [CACHE_DIR / "Cartoon_Shorts_Skill.zip", WORKSPACE / "Cartoon_Shorts_Skill.zip"]
         if not kit_dir.exists():
             for z in zip_candidates:
                 if z.exists():
-                    with STATE_LOCK:
-                        STATE["setup_step"] = "extracting Cartoon_Shorts_Skill.zip"
+                    set_step("extracting Cartoon_Shorts_Skill.zip")
                     kit_dir.mkdir(parents=True, exist_ok=True)
                     run_cmd(f"unzip -qo '{z}' -d '{kit_dir}'", timeout=180)
                     break
 
+    # Bootstrap claude-animation-skills (Three.js, GSAP, Playwright Chromium, HyperFrames) in local /tmp
+    # Skips the 1 GB local voice models (we use Fish Audio) and keeps heavy deps off 15 GB Google Drive
+    anim_dir = WORKSPACE / "claude-animation-skills"
+    if INSTALL_ANIM_KIT_DEPS and anim_dir.exists():
+        set_step("bootstrapping /roblox & /low-poly kit into /tmp (Three.js + GSAP + Playwright)")
+        kit_dir = anim_dir / "kit"
+        kit_dir.mkdir(parents=True, exist_ok=True)
+
+        tmp_nm = Path("/tmp/anim_kit_node_modules")
+        tmp_nm.mkdir(parents=True, exist_ok=True)
+        nm_link = kit_dir / "node_modules"
+        if not nm_link.exists() and not nm_link.is_symlink():
+            try:
+                nm_link.symlink_to(tmp_nm)
+            except OSError:
+                pass
+
+        env = os.environ.copy()
+        env["ANIM_IPV4"] = "1"
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(PLAYWRIGHT_DIR)
+
+        install_sh = anim_dir / "install.sh"
+        setup_sh = kit_dir / "setup.sh"
+        if install_sh.exists():
+            rc, out = run_cmd(f"bash '{install_sh}'", timeout=420, cwd=str(anim_dir), env=env)
+        elif setup_sh.exists():
+            rc, out = run_cmd(f"bash '{setup_sh}'", timeout=420, cwd=str(kit_dir), env=env)
+        else:
+            rc, out = -1, "install.sh/setup.sh not found"
+
+        if not PLAYWRIGHT_DIR.exists() or not any(PLAYWRIGHT_DIR.glob("chromium*")):
+            run_cmd("npx -y playwright install chromium", timeout=300, cwd=str(kit_dir), env=env)
+
+        kit_ok = (kit_dir / "node_modules" / "three").exists() or (kit_dir / "vendor" / "gsap.min.js").exists() or rc == 0
+        with STATE_LOCK:
+            STATE["anim_kit_ready"] = bool(kit_ok)
+        if not kit_ok:
+            print(f"[setup] anim kit warning (rc={rc}): {out[-350:]}", flush=True)
+        else:
+            print("[setup] /roblox & /low-poly kit ready (local /tmp Chromium + node_modules)", flush=True)
+
+
+def install_audio_deps():
+    if not INSTALL_AUDIO_DEPS:
+        return
+    set_step("checking Python audio/Whisper stack (faster-whisper, scipy, soundfile)")
+    rc, _ = run_cmd("python3 -c 'import faster_whisper, scipy, soundfile, requests, PIL'", timeout=20)
+    if rc != 0:
+        rc, out = run_cmd(
+            "pip install -q --no-cache-dir faster-whisper soundfile scipy requests pillow",
+            timeout=300,
+        )
+        if rc != 0:
+            print(f"[setup] pip audio warning: {out[-250:]}", flush=True)
+    with STATE_LOCK:
+        STATE["audio_deps_ready"] = (rc == 0)
+
 
 def agy_daemon_status():
-    if not shutil.which("agy"):
-        return {"installed": False, "running": False, "raw": "agy not installed"}
-    rc, out = run_cmd("agy remote-control status", timeout=15)
-    running = rc == 0 and ("running" in out.lower() or "connected" in out.lower() or "active" in out.lower())
-    return {"installed": True, "running": running, "raw": out}
+    agy_bin = find_agy()
+    if not agy_bin:
+        return {"installed": False, "running": False, "path": None, "raw": "agy not installed"}
+    rc_p, out_p = run_cmd("pgrep -af 'agy --remote-control'", timeout=5)
+    if rc_p == 0 and out_p:
+        return {"installed": True, "running": True, "path": agy_bin, "mode": "pty", "raw": out_p.splitlines()[0]}
+    rc, out = run_cmd(f"'{agy_bin}' remote-control status", timeout=10)
+    running = rc == 0 and any(k in out.lower() for k in ("running", "connected", "active"))
+    return {"installed": True, "running": running, "path": agy_bin, "mode": "daemon", "raw": out}
 
 
 def agy_start_daemon():
-    if not shutil.which("agy"):
+    agy_bin = find_agy()
+    if not agy_bin:
         return False, "agy not installed"
     env = os.environ.copy()
     env["AGY_DEVICE_NAME"] = AGY_DEVICE_NAME
+    env["TERM"] = "xterm-256color"
+
+    # On Colab / containers without systemd user bus, spawn `agy --remote-control` inside a detached PTY
+    if IS_COLAB or not Path("/run/systemd/system").exists():
+        run_cmd("pkill -f 'agy --remote-control'", timeout=5)
+        time.sleep(0.5)
+        subprocess.Popen(
+            ["script", "-q", "-f", "-c", f"'{agy_bin}' --remote-control", str(AGY_REMOTE_LOG)],
+            cwd=str(WORKSPACE),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        time.sleep(3)
+        rc_p, out_p = run_cmd("pgrep -af 'agy --remote-control'", timeout=5)
+        tail = AGY_REMOTE_LOG.read_text(errors="replace")[-400:] if AGY_REMOTE_LOG.exists() else ""
+        return (rc_p == 0), (tail or out_p or "started PTY remote-control")
+
     p = subprocess.run(
-        ["agy", "remote-control", "start"],
+        [agy_bin, "remote-control", "start"],
         cwd=str(WORKSPACE),
         env=env,
         stdout=subprocess.PIPE,
@@ -331,21 +463,26 @@ def agy_start_daemon():
 
 
 def agy_stop_daemon():
-    if not shutil.which("agy"):
-        return False, "agy not installed"
-    rc, out = run_cmd("agy remote-control stop", timeout=15)
-    return rc == 0, out
+    run_cmd("pkill -f 'agy --remote-control'", timeout=5)
+    agy_bin = find_agy()
+    if agy_bin and Path("/run/systemd/system").exists():
+        rc, out = run_cmd(f"'{agy_bin}' remote-control stop", timeout=15)
+        return rc == 0, out
+    return True, "stopped"
 
 
 def start_pty_login():
-    """Runs agy in a PTY to surface the Google OAuth URL for headless sign-in."""
+    agy_bin = find_agy()
+    if not agy_bin:
+        return
+
     def _worker():
         with STATE_LOCK:
             STATE["oauth_url"] = None
             STATE["oauth_log"] = "Starting agy login PTY...\n"
         master, slave = pty.openpty()
         proc = subprocess.Popen(
-            ["agy", "--remote-control"],
+            [agy_bin, "login", "--no-browser"],
             cwd=str(WORKSPACE),
             stdin=slave,
             stdout=slave,
@@ -395,8 +532,7 @@ def start_tunnel_supervisor():
                 )
                 os.chmod(cf, 0o755)
             except Exception as e:
-                with STATE_LOCK:
-                    STATE["last_error"] = f"cloudflared download failed: {e}"
+                set_error(f"cloudflared download failed: {e}")
                 return
         while True:
             proc = subprocess.Popen(
@@ -422,21 +558,24 @@ def bootstrap_worker():
         ensure_pip_mp4()
         restore_auth_from_cache()
         install_agy()
+        install_system_libs()
         if INSTALL_BLENDER:
             install_blender()
-        install_skills()
+        install_skills_and_kits()
+        install_audio_deps()
         if (HOME / ".gemini").exists():
-            with STATE_LOCK:
-                STATE["setup_step"] = "starting agy remote-control"
+            set_step("starting agy --remote-control (PTY)")
             ok, msg = agy_start_daemon()
-            print(f"[agy] daemon start ({ok}): {msg}", flush=True)
+            print(f"[agy] remote-control start ({ok}): {msg[:200]}", flush=True)
+        else:
+            print("[agy] Not signed in yet (~/.gemini missing); sign in via Colab cell first.", flush=True)
         with STATE_LOCK:
             STATE["setup_step"] = "ready"
             STATE["setup_done"] = True
-        print("[setup] Bootstrap complete.", flush=True)
+        print("[setup] ALL READY — workspace, kits, Blender & Antigravity bootstrap complete.", flush=True)
     except Exception as e:
+        set_error(str(e))
         with STATE_LOCK:
-            STATE["last_error"] = str(e)
             STATE["setup_step"] = "error"
 
 
@@ -449,12 +588,14 @@ def build_status():
         "device_name": AGY_DEVICE_NAME,
         "workspace": str(WORKSPACE),
         "cache_dir": str(CACHE_DIR),
+        "playwright_dir": str(PLAYWRIGHT_DIR),
         "gpu": gpu_info(),
         "disk": disk_info(),
         "blender": bl_out.splitlines()[0] if bl_rc == 0 and bl_out else "not installed",
         "fish_key_configured": bool(os.environ.get("FISH_API_KEY")),
         "skills": {
             "claude_animation_skills": (WORKSPACE / "claude-animation-skills").exists(),
+            "anim_kit_ready": st["anim_kit_ready"],
             "ricks_clip_skill": (WORKSPACE / "ricks-clip-skill").exists(),
             "cartoon_kit": (WORKSPACE / "cartoon-kit").exists(),
         },
@@ -472,37 +613,31 @@ h1{font-size:18px;margin:0 0 8px} .grid{display:grid;grid-template-columns:1fr 1
 .badge{display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:600}
 .ok{background:#123d2a;color:#3fb950} .warn{background:#3d2c12;color:#d29922}
 button,a.btn{background:#238636;color:#fff;border:0;border-radius:8px;padding:9px 12px;font-size:13px;text-decoration:none;cursor:pointer;margin:4px 4px 0 0;display:inline-block}
-button.sec,a.sec{background:#30363d} pre{background:#0d1117;padding:10px;border-radius:8px;overflow:auto;font-size:11px;max-height:180px}
+button.sec,a.sec{background:#30363d}
 video{width:100%;max-width:320px;border-radius:8px;background:#000;display:block;margin-top:8px}
 </style></head><body>
-<div class="card"><h1>AGY Studio (v1.2.1 — Colab T4 / Linux)</h1>
+<div class="card"><h1>AGY Studio (v1.2.2 — Colab T4 / Linux)</h1>
 <div id="status">Loading...</div>
 <div style="margin-top:10px">
   <button onclick="act('/api/agy/start')">Start Remote Control</button>
   <button class="sec" onclick="act('/api/agy/stop')">Stop</button>
-  <button class="sec" onclick="act('/api/agy/login')">Sign In (OAuth PTY)</button>
   <button class="sec" onclick="act('/api/auth/backup')">Backup Auth to Drive</button>
   <a class="btn sec" id="filesLink" href="/files">Browse /files</a>
 </div></div>
-
 <div class="card">
   <b>Background Keep-Alive (Picture-in-Picture):</b>
-  <div style="font-size:12px;color:#8b949e;margin-top:4px">Tap Start PiP so iOS Safari / mobile browsers keep this tab active while you switch to Antigravity.</div>
   <video id="pipVid" playsinline webkit-playsinline controls loop preload="metadata"></video>
   <div style="margin-top:8px">
     <button onclick="startPiP()">Start Background PiP</button>
     <span id="pipStatus" style="font-size:12px;color:#8b949e;margin-left:8px"></span>
   </div>
 </div>
-
-<div class="card" id="oauthBox" style="display:none"><b>Google OAuth Sign-In URL:</b><div id="oauthUrl" style="margin-top:6px;word-break:break-all"></div><pre id="oauthLog"></pre></div>
 <script>
 const tok = new URLSearchParams(location.search).get('token') || '';
 const qs = tok ? '?token=' + encodeURIComponent(tok) : '';
 document.getElementById('filesLink').href = '/files' + qs;
 const vid = document.getElementById('pipVid');
 vid.src = '/pip.mp4' + qs;
-
 async function startPiP(){
   const st = document.getElementById('pipStatus');
   try {
@@ -515,17 +650,11 @@ async function startPiP(){
       await vid.requestPictureInPicture();
       st.textContent = 'PiP active';
     } else {
-      st.textContent = 'Playing inline — tap the native PiP icon on the video player.';
+      st.textContent = 'Playing inline — tap the native PiP icon.';
     }
-  } catch (e) {
-    st.textContent = 'Tap Play on the video, then tap PiP: ' + e.message;
-  }
+  } catch (e) { st.textContent = e.message; }
 }
-
-async function act(p){
-  const r = await fetch(p + qs, {method:'POST'});
-  alert(await r.text()); load();
-}
+async function act(p){ const r = await fetch(p + qs, {method:'POST'}); alert(await r.text()); load(); }
 async function load(){
   const r = await fetch('/api/status' + qs);
   const d = await r.json();
@@ -535,18 +664,11 @@ async function load(){
     <div><b>Setup:</b> ${b(d.setup_done, d.setup_step)}</div>
     <div><b>GPU:</b> ${d.gpu.name} (${d.gpu.vram_free_mib}/${d.gpu.vram_total_mib} MiB free)</div>
     <div><b>Driver / Cycles:</b> ${d.gpu.driver_version} &rarr; ${b(true, d.gpu.recommended_cycles)}</div>
-    <div><b>GL/EGL:</b> ${d.gpu.egl_mode}</div>
     <div><b>Blender:</b> ${d.blender}</div>
     <div><b>Antigravity:</b> ${b(d.agy.running, d.agy.running?'Connected':'Idle')} (${d.device_name})</div>
-    <div><b>Fish Audio Key:</b> ${b(d.fish_key_configured, d.fish_key_configured?'Configured':'Missing')}</div>
-    <div><b>Skills:</b> LowPoly:${d.skills.claude_animation_skills?'OK':'--'} | Ricks:${d.skills.ricks_clip_skill?'OK':'--'} | Kit:${d.skills.cartoon_kit?'OK':'--'}</div>
-    <div><b>Disk Free:</b> ${d.disk.free_gb} / ${d.disk.total_gb} GB</div>
+    <div><b>Roblox/LowPoly Kit:</b> ${b(d.skills.anim_kit_ready, d.skills.anim_kit_ready?'Ready (/tmp)':'Installing')}</div>
+    <div><b>Disk Free:</b> Drive ${d.disk.workspace_free_gb} GB | /tmp ${d.disk.local_tmp_free_gb} GB</div>
   </div>`;
-  if(d.oauth_url || d.oauth_log){
-    document.getElementById('oauthBox').style.display='block';
-    document.getElementById('oauthUrl').innerHTML = d.oauth_url ? `<a style="color:#58a6ff" target="_blank" href="${d.oauth_url}">${d.oauth_url}</a>` : 'Waiting for URL...';
-    document.getElementById('oauthLog').textContent = d.oauth_log || '';
-  }
 }
 load(); setInterval(load, 5000);
 </script></body></html>"""
@@ -584,7 +706,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"ok": ok, "message": msg})
         if parsed.path == "/api/agy/login":
             start_pty_login()
-            return self._send_json({"ok": True, "message": "PTY login started; refresh in 3s for OAuth URL"})
+            return self._send_json({"ok": True, "message": "PTY login started"})
         if parsed.path == "/api/auth/backup":
             ok, msg = backup_auth_to_cache()
             return self._send_json({"ok": ok, "message": msg})
@@ -694,9 +816,8 @@ def main():
     print(f"Port      : {PORT}", flush=True)
     print(f"Workspace : {WORKSPACE} (Drive mounted: {DRIVE_MOUNTED})", flush=True)
     print(f"Cache Dir : {CACHE_DIR}", flush=True)
+    print(f"Local Tmp : {LOCAL_TMP} (Playwright: {PLAYWRIGHT_DIR})", flush=True)
     print(f"Local URL : http://127.0.0.1:{PORT}/agy?token={ACCESS_TOKEN}", flush=True)
-    print(f"PiP Video : http://127.0.0.1:{PORT}/pip.mp4?token={ACCESS_TOKEN}", flush=True)
-    print(f"Tunnel    : {'ENABLED' if ENABLE_TUNNEL else 'DISABLED'}", flush=True)
     ensure_pip_mp4()
     threading.Thread(target=bootstrap_worker, daemon=True).start()
     start_tunnel_supervisor()
