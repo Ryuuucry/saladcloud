@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-agy_colab_server.py (v1.2.0) — Google Colab T4 & SaladCloud Unified Workspace Server
+agy_colab_server.py (v1.2.1) — Google Colab T4 & SaladCloud Unified Workspace Server
+- Fixes Errno 98 on Colab by defaulting to port 8765 (8080 is used by Colab's backend)
 - Symlinks /workspace -> Google Drive on Colab for persistent projects & auth backups
+- Generates & serves a real H.264/AAC MP4 (/pip.mp4) with HTTP Range for iOS/mobile PiP background keep-alive
 - Installs & caches Blender 5.2.6 LTS, Google Antigravity CLI (agy), and animation skills
 - Runs agy remote-control daemon + mobile /agy dashboard + HTTP-Range /files media server
 - Auto-detects GPU VRAM, NVIDIA driver (>=575 OptiX vs CUDA), and EGL/WSL2 status
-- Optional Cloudflare Tunnel supervisor (off by default on Colab Free)
 """
 import base64
 import html
@@ -27,9 +28,10 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-VERSION = "1.2.0"
-PORT = int(os.environ.get("PORT", "8080"))
+VERSION = "1.2.1"
 IS_COLAB = os.path.exists("/content") or "COLAB_RELEASE_TAG" in os.environ
+# Port 8080 is reserved by Google Colab's own backend; default to 8765 on Colab
+PORT = int(os.environ.get("PORT", "8765" if IS_COLAB else "8080"))
 DRIVE_ROOT = Path("/content/drive/MyDrive")
 DRIVE_MOUNTED = DRIVE_ROOT.exists()
 
@@ -63,15 +65,17 @@ INSTALL_BLENDER = os.environ.get("INSTALL_BLENDER", "1") == "1"
 INSTALL_ANIMATION_SKILLS = os.environ.get("INSTALL_ANIMATION_SKILLS", "1") == "1"
 INSTALL_RICKS_CLIP = os.environ.get("INSTALL_RICKS_CLIP", "1") == "1"
 INSTALL_CARTOON_KIT = os.environ.get("INSTALL_CARTOON_KIT", "1") == "1"
-# Default OFF on Colab Free (tunneled web UIs require Colab Compute Units / paid balance)
 ENABLE_TUNNEL = os.environ.get("ENABLE_CLOUDFLARE_TUNNEL", "0" if IS_COLAB else "1") == "1"
+PIP_MP4_PATH = CACHE_DIR / "pip_keepalive.mp4"
 
 STATE = {
     "version": VERSION,
     "mode": "colab" if IS_COLAB else "linux",
+    "port": PORT,
     "drive_mounted": DRIVE_MOUNTED,
     "setup_step": "initializing",
     "setup_done": False,
+    "pip_ready": False,
     "tunnel_url": None,
     "oauth_url": None,
     "oauth_log": "",
@@ -94,6 +98,53 @@ def run_cmd(cmd, timeout=120, cwd=None):
         return p.returncode, p.stdout.strip()
     except Exception as e:
         return -1, str(e)
+
+
+def ensure_pip_mp4():
+    """Generates a tiny, iOS Safari-compatible H.264 + AAC MP4 for Picture-in-Picture backgrounding."""
+    if PIP_MP4_PATH.exists() and PIP_MP4_PATH.stat().st_size > 10_000:
+        with STATE_LOCK:
+            STATE["pip_ready"] = True
+        return True
+    if not shutil.which("ffmpeg"):
+        print("[pip] ffmpeg not found; cannot build pip_keepalive.mp4", flush=True)
+        return False
+    tmp = PIP_MP4_PATH.with_suffix(".tmp.mp4")
+    cmds = [
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=0x0f1117:s=320x180:r=15:d=12",
+            "-f", "lavfi", "-i", "color=c=0x3fb950:s=24x10:r=15:d=12",
+            "-f", "lavfi", "-i", "sine=frequency=40:sample_rate=44100:duration=12",
+            "-filter_complex", "[0:v]drawbox=x=10:y=10:w=300:h=160:color=0x238636:t=3[bg];[bg][1:v]overlay=x='20+mod(n*3,256)':y=85:shortest=1[v]",
+            "-map", "[v]", "-map", "2:a",
+            "-af", "volume=-55dB",
+            "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0", "-pix_fmt", "yuv420p",
+            "-g", "15", "-crf", "28",
+            "-c:a", "aac", "-b:a", "32k", "-ac", "1", "-ar", "44100",
+            "-movflags", "+faststart", "-shortest", str(tmp),
+        ],
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=0x0f1117:s=320x180:r=15:d=12",
+            "-f", "lavfi", "-i", "sine=frequency=40:sample_rate=44100:duration=12",
+            "-af", "volume=-55dB",
+            "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0", "-pix_fmt", "yuv420p",
+            "-g", "15", "-crf", "28",
+            "-c:a", "aac", "-b:a", "32k", "-ac", "1", "-ar", "44100",
+            "-movflags", "+faststart", "-shortest", str(tmp),
+        ],
+    ]
+    for cmd in cmds:
+        rc, out = run_cmd(cmd, timeout=60)
+        if rc == 0 and tmp.exists() and tmp.stat().st_size > 10_000:
+            tmp.replace(PIP_MP4_PATH)
+            with STATE_LOCK:
+                STATE["pip_ready"] = True
+            print(f"[pip] Ready: {PIP_MP4_PATH} ({PIP_MP4_PATH.stat().st_size // 1024} KB)", flush=True)
+            return True
+        print(f"[pip] Attempt failed (rc={rc}): {out}", flush=True)
+    return False
 
 
 def gpu_info():
@@ -121,7 +172,6 @@ def gpu_info():
                 major = int(parts[3].split(".")[0])
             except Exception:
                 major = 0
-            # Blender 5.2+ OptiX requires driver >= 575 and Turing/RTX+ (T4, L4, RTX 20/30/40/50)
             has_rt = any(k in parts[0].upper() for k in ("RTX", "T4", "L4", "A10", "A40", "L40"))
             info["recommended_cycles"] = "OPTIX" if (has_rt and major >= 575) else "CUDA"
     if info["wsl2_dxg"] and not os.path.exists("/usr/lib/wsl/lib"):
@@ -167,20 +217,20 @@ def install_blender():
         last_err = None
         for u in urls:
             try:
-                print(f"[setup] Downloading {u} -> {cached_tar}")
+                print(f"[setup] Downloading {u} -> {cached_tar}", flush=True)
                 download_file(u, cached_tar)
                 last_err = None
                 break
             except Exception as e:
                 last_err = e
-                print(f"[setup] Mirror failed ({u}): {e}")
+                print(f"[setup] Mirror failed ({u}): {e}", flush=True)
         if last_err:
             with STATE_LOCK:
                 STATE["last_error"] = f"Blender download failed: {last_err}"
             return
     opt_dir = Path("/opt") / f"blender-{BLENDER_VER}-linux-x64"
     if not (opt_dir / "blender").exists():
-        print(f"[setup] Extracting {cached_tar} -> /opt/")
+        print(f"[setup] Extracting {cached_tar} -> /opt/", flush=True)
         rc, out = run_cmd(f"tar -xf '{cached_tar}' -C /opt", timeout=300)
         if rc != 0:
             with STATE_LOCK:
@@ -190,7 +240,7 @@ def install_blender():
     if link.is_symlink() or link.exists():
         link.unlink()
     link.symlink_to(opt_dir / "blender")
-    print("[setup] Blender ready:", run_cmd("blender --version")[1].splitlines()[0])
+    print("[setup] Blender ready:", run_cmd("blender --version")[1].splitlines()[0], flush=True)
 
 
 def install_agy():
@@ -210,10 +260,10 @@ def restore_auth_from_cache():
         try:
             with tarfile.open(backup, "r:gz") as tf:
                 tf.extractall(HOME)
-            print(f"[auth] Restored ~/.gemini from {backup}")
+            print(f"[auth] Restored ~/.gemini from {backup}", flush=True)
             return True
         except Exception as e:
-            print(f"[auth] Restore failed: {e}")
+            print(f"[auth] Restore failed: {e}", flush=True)
     return False
 
 
@@ -241,7 +291,7 @@ def install_skills():
                 STATE["setup_step"] = f"cloning {dst.name}"
             rc, out = run_cmd(f"git clone --depth 1 '{url}' '{dst}'", timeout=180)
             if rc != 0:
-                print(f"[setup] Clone warning for {dst.name}: {out[-200:]}")
+                print(f"[setup] Clone warning for {dst.name}: {out[-200:]}", flush=True)
     if INSTALL_CARTOON_KIT:
         kit_dir = WORKSPACE / "cartoon-kit"
         zip_candidates = [CACHE_DIR / "Cartoon_Shorts_Skill.zip", WORKSPACE / "Cartoon_Shorts_Skill.zip"]
@@ -360,7 +410,7 @@ def start_tunnel_supervisor():
                 if m:
                     with STATE_LOCK:
                         STATE["tunnel_url"] = m.group(0)
-                    print(f"[tunnel] Public URL: {m.group(0)}/agy?token={ACCESS_TOKEN}")
+                    print(f"[tunnel] Public URL: {m.group(0)}/agy?token={ACCESS_TOKEN}", flush=True)
             proc.wait()
             time.sleep(5)
 
@@ -369,6 +419,7 @@ def start_tunnel_supervisor():
 
 def bootstrap_worker():
     try:
+        ensure_pip_mp4()
         restore_auth_from_cache()
         install_agy()
         if INSTALL_BLENDER:
@@ -378,11 +429,11 @@ def bootstrap_worker():
             with STATE_LOCK:
                 STATE["setup_step"] = "starting agy remote-control"
             ok, msg = agy_start_daemon()
-            print(f"[agy] daemon start ({ok}): {msg}")
+            print(f"[agy] daemon start ({ok}): {msg}", flush=True)
         with STATE_LOCK:
             STATE["setup_step"] = "ready"
             STATE["setup_done"] = True
-        print("[setup] Bootstrap complete.")
+        print("[setup] Bootstrap complete.", flush=True)
     except Exception as e:
         with STATE_LOCK:
             STATE["last_error"] = str(e)
@@ -422,8 +473,9 @@ h1{font-size:18px;margin:0 0 8px} .grid{display:grid;grid-template-columns:1fr 1
 .ok{background:#123d2a;color:#3fb950} .warn{background:#3d2c12;color:#d29922}
 button,a.btn{background:#238636;color:#fff;border:0;border-radius:8px;padding:9px 12px;font-size:13px;text-decoration:none;cursor:pointer;margin:4px 4px 0 0;display:inline-block}
 button.sec,a.sec{background:#30363d} pre{background:#0d1117;padding:10px;border-radius:8px;overflow:auto;font-size:11px;max-height:180px}
+video{width:100%;max-width:320px;border-radius:8px;background:#000;display:block;margin-top:8px}
 </style></head><body>
-<div class="card"><h1>AGY Studio (v1.2.0 — Colab T4 / Linux)</h1>
+<div class="card"><h1>AGY Studio (v1.2.1 — Colab T4 / Linux)</h1>
 <div id="status">Loading...</div>
 <div style="margin-top:10px">
   <button onclick="act('/api/agy/start')">Start Remote Control</button>
@@ -432,20 +484,54 @@ button.sec,a.sec{background:#30363d} pre{background:#0d1117;padding:10px;border-
   <button class="sec" onclick="act('/api/auth/backup')">Backup Auth to Drive</button>
   <a class="btn sec" id="filesLink" href="/files">Browse /files</a>
 </div></div>
+
+<div class="card">
+  <b>Background Keep-Alive (Picture-in-Picture):</b>
+  <div style="font-size:12px;color:#8b949e;margin-top:4px">Tap Start PiP so iOS Safari / mobile browsers keep this tab active while you switch to Antigravity.</div>
+  <video id="pipVid" playsinline webkit-playsinline controls loop preload="metadata"></video>
+  <div style="margin-top:8px">
+    <button onclick="startPiP()">Start Background PiP</button>
+    <span id="pipStatus" style="font-size:12px;color:#8b949e;margin-left:8px"></span>
+  </div>
+</div>
+
 <div class="card" id="oauthBox" style="display:none"><b>Google OAuth Sign-In URL:</b><div id="oauthUrl" style="margin-top:6px;word-break:break-all"></div><pre id="oauthLog"></pre></div>
 <script>
 const tok = new URLSearchParams(location.search).get('token') || '';
-document.getElementById('filesLink').href = '/files' + (tok ? '?token=' + encodeURIComponent(tok) : '');
+const qs = tok ? '?token=' + encodeURIComponent(tok) : '';
+document.getElementById('filesLink').href = '/files' + qs;
+const vid = document.getElementById('pipVid');
+vid.src = '/pip.mp4' + qs;
+
+async function startPiP(){
+  const st = document.getElementById('pipStatus');
+  try {
+    vid.muted = false;
+    await vid.play();
+    if (typeof vid.webkitSetPresentationMode === 'function' && vid.webkitSupportsPresentationMode && vid.webkitSupportsPresentationMode('picture-in-picture')) {
+      vid.webkitSetPresentationMode('picture-in-picture');
+      st.textContent = 'PiP active (iOS Safari)';
+    } else if (document.pictureInPictureEnabled && typeof vid.requestPictureInPicture === 'function') {
+      await vid.requestPictureInPicture();
+      st.textContent = 'PiP active';
+    } else {
+      st.textContent = 'Playing inline — tap the native PiP icon on the video player.';
+    }
+  } catch (e) {
+    st.textContent = 'Tap Play on the video, then tap PiP: ' + e.message;
+  }
+}
+
 async function act(p){
-  const r = await fetch(p + (tok ? '?token='+encodeURIComponent(tok) : ''), {method:'POST'});
+  const r = await fetch(p + qs, {method:'POST'});
   alert(await r.text()); load();
 }
 async function load(){
-  const r = await fetch('/api/status' + (tok ? '?token='+encodeURIComponent(tok) : ''));
+  const r = await fetch('/api/status' + qs);
   const d = await r.json();
   const b = (ok,t)=>`<span class="badge ${ok?'ok':'warn'}">${t}</span>`;
   document.getElementById('status').innerHTML = `<div class="grid">
-    <div><b>Mode:</b> ${d.mode} (Drive: ${d.drive_mounted?'Mounted':'Local'})</div>
+    <div><b>Mode:</b> ${d.mode} :${d.port} (Drive: ${d.drive_mounted?'Mounted':'Local'})</div>
     <div><b>Setup:</b> ${b(d.setup_done, d.setup_step)}</div>
     <div><b>GPU:</b> ${d.gpu.name} (${d.gpu.vram_free_mib}/${d.gpu.vram_total_mib} MiB free)</div>
     <div><b>Driver / Cycles:</b> ${d.gpu.driver_version} &rarr; ${b(true, d.gpu.recommended_cycles)}</div>
@@ -481,6 +567,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = json.dumps(obj, indent=2).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -506,12 +593,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/health":
-            return self._send_json({"ok": True, "version": VERSION, "mode": STATE["mode"]})
+            return self._send_json({"ok": True, "version": VERSION, "mode": STATE["mode"], "port": PORT, "pip_ready": STATE["pip_ready"]})
         if not self._authed(parsed):
             return self._send_json({"error": "unauthorized (pass ?token=...)"}, 401)
 
         qs = urllib.parse.parse_qs(parsed.query)
         set_cookie = (qs.get("token") or [""])[0] == ACCESS_TOKEN
+
+        if parsed.path == "/pip.mp4":
+            if not PIP_MP4_PATH.exists():
+                ensure_pip_mp4()
+            if not PIP_MP4_PATH.exists():
+                return self._send_json({"error": "pip.mp4 not available"}, 503)
+            return self._serve_file_range(PIP_MP4_PATH, download=False, ctype_override="video/mp4")
 
         if parsed.path in ("/", "/agy"):
             raw = DASHBOARD_HTML.encode()
@@ -555,9 +649,9 @@ class Handler(BaseHTTPRequestHandler):
 
         return self._send_json({"error": "not found"}, 404)
 
-    def _serve_file_range(self, path: Path, download=False):
+    def _serve_file_range(self, path: Path, download=False, ctype_override=None):
         size = path.stat().st_size
-        ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        ctype = ctype_override or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
         rng = self.headers.get("Range")
         start, end = 0, size - 1
         code = HTTPStatus.OK
@@ -572,6 +666,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Length", str(length))
         if code == HTTPStatus.PARTIAL_CONTENT:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -595,11 +690,14 @@ class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def main():
-    print(f"=== AGY Studio Server v{VERSION} ({STATE['mode']}) ===")
-    print(f"Workspace : {WORKSPACE} (Drive mounted: {DRIVE_MOUNTED})")
-    print(f"Cache Dir : {CACHE_DIR}")
-    print(f"Local URL : http://127.0.0.1:{PORT}/agy?token={ACCESS_TOKEN}")
-    print(f"Tunnel    : {'ENABLED' if ENABLE_TUNNEL else 'DISABLED (use antigravity.google.com + Google Drive on Colab Free)'}")
+    print(f"=== AGY Studio Server v{VERSION} ({STATE['mode']}) ===", flush=True)
+    print(f"Port      : {PORT}", flush=True)
+    print(f"Workspace : {WORKSPACE} (Drive mounted: {DRIVE_MOUNTED})", flush=True)
+    print(f"Cache Dir : {CACHE_DIR}", flush=True)
+    print(f"Local URL : http://127.0.0.1:{PORT}/agy?token={ACCESS_TOKEN}", flush=True)
+    print(f"PiP Video : http://127.0.0.1:{PORT}/pip.mp4?token={ACCESS_TOKEN}", flush=True)
+    print(f"Tunnel    : {'ENABLED' if ENABLE_TUNNEL else 'DISABLED'}", flush=True)
+    ensure_pip_mp4()
     threading.Thread(target=bootstrap_worker, daemon=True).start()
     start_tunnel_supervisor()
     with ThreadedServer(("0.0.0.0", PORT), Handler) as srv:
