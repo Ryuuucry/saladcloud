@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agy_salad_server.py — Google Antigravity Remote Control + Blender 5.2 + Fish Audio + Animation Skills + /files (v1.0.2).
+"""agy_salad_server.py — Google Antigravity Remote Control + Blender 5.2 + Fish Audio + Cartoon Shorts + Animation Skills + /files (v1.0.3).
 
 Standalone SaladCloud container server for using Google Antigravity (`agy`) with your own
 Google Antigravity account/tokens on a SaladCloud GPU (no local LLM / no 28 GB GGUF download):
@@ -7,9 +7,10 @@ Google Antigravity account/tokens on a SaladCloud GPU (no local LLM / no 28 GB G
 - Auto-installs Google Antigravity CLI (`agy`) in background
 - Detects Native Linux GPU vs WSL2 host immediately on boot so you know if EEVEE uses hardware GPU
 - Auto-installs shared video prereqs (git, ffmpeg, python3-venv, Node.js 22 LTS, Chromium/GL/EGL/libass libs)
-- Auto-installs BOTH animation skill suites (individually toggleable via env vars):
+- Auto-installs ALL THREE animation skill suites (individually toggleable via env vars):
   1) JosuaZxz/ricks-clip-skill + Blender 5.2 LTS (`INSTALL_RICKS_SKILL`, `BLENDER_VERSION`, `FISH_API_KEY`)
-  2) artemnovitckii/claude-animation-skills (`INSTALL_ANIMATION_SKILLS`, optional `ANIMATION_SKILLS_VOICE`)
+  2) Ryuuucry/saladcloud Cartoon_Shorts_Skill.zip (`INSTALL_CARTOON_SHORTS_SKILL`, `CARTOON_SHORTS_ZIP_URL`)
+  3) artemnovitckii/claude-animation-skills (`INSTALL_ANIMATION_SKILLS`, optional `ANIMATION_SKILLS_VOICE`)
 - Writes `/workspace/AGENTS.md` so Antigravity immediately knows skill paths, `FISH_API_KEY`, and `/files` delivery
 - Mobile-friendly Safari Web Dashboard (`/agy?token=...`) with live diagnostics, PTY OAuth sign-in,
   and Remote Control management
@@ -41,6 +42,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -99,6 +101,14 @@ RICKS_DIR = Path(os.getenv("RICKS_DIR", "/workspace/ricks-clip-skill"))
 BLENDER_VERSION = os.getenv("BLENDER_VERSION", "5.2.6").strip()
 BLENDER_URL = os.getenv("BLENDER_URL", "").strip()
 
+# Skill Suite 3: Cartoon_Shorts_Skill.zip (`rick-style-short` 2D-cards-in-3D Cycles Blender kit)
+INSTALL_CARTOON_SHORTS_SKILL = env_bool("INSTALL_CARTOON_SHORTS_SKILL", True)
+CARTOON_SHORTS_ZIP_URL = os.getenv(
+    "CARTOON_SHORTS_ZIP_URL",
+    "https://github.com/Ryuuucry/saladcloud/raw/main/Cartoon_Shorts_Skill.zip",
+).strip()
+CARTOON_KIT_DIR = Path(os.getenv("CARTOON_KIT_DIR", "/workspace/cartoon-kit"))
+
 # Cloudflare Tunnel (optional fast HTTPS access for /agy and /files downloads)
 ENABLE_CLOUDFLARED = env_bool("ENABLE_CLOUDFLARED", True)
 CLOUDFLARE_TUNNEL_TOKEN = os.getenv("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
@@ -136,7 +146,7 @@ TRYCLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.
 
 RUNTIME: Dict[str, Any] = {
     "service": "salad-antigravity",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "phase": "initializing",
     "gpu_name": None,
     "vram_free_mib": 0,
@@ -163,6 +173,9 @@ RUNTIME: Dict[str, Any] = {
     "ricks_ready": False,
     "ricks_phase": "disabled" if not INSTALL_RICKS_SKILL else "pending",
     "ricks_error": None,
+    "cartoon_skill_ready": False,
+    "cartoon_skill_phase": "disabled" if not INSTALL_CARTOON_SHORTS_SKILL else "pending",
+    "cartoon_skill_error": None,
     "blender_version": None,
     "node_version": None,
     "ffmpeg_ready": False,
@@ -654,6 +667,8 @@ def write_workspace_agents_md() -> None:
         "- **Fish Audio API:** `FISH_API_KEY` environment variable is available when configured\n"
         f"- **Ricks Clip Skill:** `{RICKS_DIR}/skills/ricks-clips-animation/SKILL.md` "
         f"and `{RICKS_DIR}/skills/brain-snack-animation/SKILL.md`\n"
+        f"- **Cartoon Shorts Skill (rick-style-short):** `{CARTOON_KIT_DIR}/rick-style-short/SKILL.md` "
+        f"(kit root: `{CARTOON_KIT_DIR}`, Linux-adapted with `/usr/local/bin/blender`, Cycles GPU, `cv2`, and cross-platform `watchdog.py`)\n"
         f"- **Claude Animation Skills:** `{ANIMATION_SKILLS_DIR}/skills/*/SKILL.md`\n\n"
         "## Output & Download Rules\n"
         "- Save all finished `.mp4` videos, `.mp3` previews, and `.png` contact sheets inside `/workspace/<project-name>/`.\n"
@@ -711,7 +726,7 @@ def _install_blender_52() -> str:
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.0.2"},
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.0.3"},
             )
             with urllib.request.urlopen(req, timeout=90) as resp, open(tar_path, "wb") as out:
                 if getattr(resp, "status", 200) != 200:
@@ -808,7 +823,7 @@ def _ensure_shared_video_prereqs() -> None:
                 "-c",
                 "set -e; apt-get update -qq; "
                 "apt-get install -y -qq "
-                "git ffmpeg xz-utils gnupg xvfb python3-venv "
+                "git ffmpeg xz-utils gnupg xvfb python3-venv fonts-dejavu-core fonts-liberation "
                 "libegl1 libgl1 libx11-6 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libxrender1 "
                 "libass9 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 "
                 "libxcomposite1 libxdamage1 libxrandr2 libgbm1 >/dev/null; "
@@ -923,6 +938,245 @@ def _install_ricks_clip_skill() -> None:
         RUNTIME["ricks_error"] = str(e)
         log(f"ricks-clip-skill failed: {e}")
 
+def _normalize_github_download_url(url: str) -> str:
+    m = re.match(r"^https?://github\.com/([^/]+/[^/]+)/blob/(.+)$", url.strip())
+    if m:
+        return f"https://github.com/{m.group(1)}/raw/{m.group(2)}"
+    return url.strip()
+
+
+def _patch_cartoon_kit_for_linux(kit_root: Path) -> Tuple[int, bool]:
+    """Point C:\cartoon-kit paths to kit_root, normalize Windows backslashes, and make watchdog.py Linux-safe."""
+    root_posix = kit_root.resolve().as_posix()
+    updated = 0
+    win_root_re = re.compile(r"""C:[\\/]+cartoon-kit([^"'\r\n]*)""")
+
+    for py_file in kit_root.rglob("*.py"):
+        if py_file.name == "set_root.py":
+            continue
+        try:
+            raw = py_file.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+
+        def _repl(match: re.Match) -> str:
+            rest = match.group(1).replace("\\", "/")
+            return root_posix + rest
+
+        new_txt = win_root_re.sub(_repl, raw)
+        if new_txt != raw:
+            py_file.write_text(new_txt, encoding="utf-8")
+            updated += 1
+
+    watchdog_patched = False
+    wd_path = kit_root / "rick-match" / "render" / "watchdog.py"
+    if wd_path.is_file():
+        linux_watchdog = """# Render watchdog (Linux + Windows cross-platform).
+# python render/watchdog.py --watch OUTDIR [--stall 600] [--max 3600] [--log FILE] -- <command ...>
+import argparse, os, signal, subprocess, sys, time
+
+
+def blender_pids():
+    if os.name == "nt":
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq blender.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True,
+        ).stdout
+        return [int(l.split('","')[1]) for l in out.splitlines() if l.startswith('"blender.exe"')]
+    res = subprocess.run(["pgrep", "-x", "blender"], capture_output=True, text=True)
+    return [int(x) for x in res.stdout.split() if x.isdigit()]
+
+
+def kill_tree(pid):
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+        time.sleep(1.5)
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def newest(d):
+    t, n = 0.0, 0
+    for r, _, fs in os.walk(d):
+        for f in fs:
+            try:
+                t = max(t, os.path.getmtime(os.path.join(r, f)))
+                n += 1
+            except OSError:
+                pass
+    return t, n
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--watch", required=True)
+    ap.add_argument("--stall", type=float, default=600)
+    ap.add_argument("--max", type=float, default=3600)
+    ap.add_argument("--log")
+    ap.add_argument("--kill-stale", action="store_true")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER)
+    a = ap.parse_args()
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
+
+    def say(m):
+        line = time.strftime("%H:%M:%S ") + "WATCHDOG " + m
+        print(line, flush=True)
+        if a.log:
+            with open(a.log, "a", encoding="utf-8") as fh:
+                fh.write(line + "\\n")
+
+    stale = blender_pids()
+    if stale:
+        if not a.kill_stale:
+            say(f"blender already running {stale}: refusing (pass --kill-stale)")
+            sys.exit(3)
+        for p in stale:
+            kill_tree(p)
+        say(f"killed stale blender {stale}")
+        time.sleep(2)
+
+    os.makedirs(a.watch, exist_ok=True)
+    t0 = time.time()
+    last_t, last_n = newest(a.watch)
+    last_change = t0
+    say(f"start (stall {a.stall:.0f}s, max {a.max:.0f}s): {' '.join(cmd)}")
+    pr = subprocess.Popen(cmd, start_new_session=(os.name != "nt"))
+    while True:
+        try:
+            rc = pr.wait(timeout=15)
+            say(f"done rc={rc} in {time.time() - t0:.0f}s")
+            sys.exit(rc)
+        except subprocess.TimeoutExpired:
+            pass
+        t, n = newest(a.watch)
+        now = time.time()
+        if t > last_t or n != last_n:
+            last_t, last_n, last_change = t, n, now
+        why = None
+        if now - last_change > a.stall:
+            why = f"stall: nothing new in {a.watch} for {now - last_change:.0f}s"
+        elif now - t0 > a.max:
+            why = f"timeout: run passed {a.max:.0f}s"
+        if why:
+            say(why + " -> killing the process tree")
+            kill_tree(pr.pid)
+            for p in blender_pids():
+                kill_tree(p)
+            sys.exit(124)
+
+
+if __name__ == "__main__":
+    main()
+"""
+        wd_path.write_text(linux_watchdog, encoding="utf-8")
+        watchdog_patched = True
+
+    return updated, watchdog_patched
+
+
+def _link_cartoon_shorts_skill(skill_dir: Path) -> None:
+    if not (skill_dir / "SKILL.md").is_file():
+        return
+    targets = [
+        WORKSPACE_DIR / ".agents" / "skills" / "rick-style-short",
+        WORKSPACE_DIR / ".claude" / "skills" / "rick-style-short",
+        HOME_DIR / ".gemini" / "antigravity" / "skills" / "rick-style-short",
+    ]
+    for dst in targets:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.is_symlink():
+                dst.unlink()
+            elif dst.exists():
+                continue
+            dst.symlink_to(skill_dir)
+        except Exception as e:
+            log(f"CartoonShorts: could not link skill to {dst}: {e}")
+
+
+def _install_cartoon_shorts_skill() -> None:
+    if not INSTALL_CARTOON_SHORTS_SKILL:
+        RUNTIME["cartoon_skill_phase"] = "disabled"
+        return
+    zip_path = Path("/tmp/Cartoon_Shorts_Skill.zip")
+    try:
+        RUNTIME["cartoon_skill_error"] = None
+        if not _cmd_first_line(["blender", "--version"]):
+            RUNTIME["cartoon_skill_phase"] = "installing_blender"
+            RUNTIME["blender_version"] = _install_blender_52()
+
+        RUNTIME["cartoon_skill_phase"] = "installing_python_deps"
+        with SYS_INSTALL_LOCK:
+            _pip_install(
+                ["numpy", "scipy", "faster-whisper", "requests", "pillow", "opencv-python-headless"],
+                timeout=420,
+            )
+
+        skill_dir = CARTOON_KIT_DIR / "rick-style-short"
+        if not (skill_dir / "SKILL.md").is_file() or not (CARTOON_KIT_DIR / "rick-match").is_dir():
+            url = _normalize_github_download_url(CARTOON_SHORTS_ZIP_URL)
+            RUNTIME["cartoon_skill_phase"] = "downloading_zip"
+            log(f"CartoonShorts: downloading {url} ...")
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.0.3"},
+            )
+            with urllib.request.urlopen(req, timeout=180) as resp, open(zip_path, "wb") as out:
+                if getattr(resp, "status", 200) != 200:
+                    raise RuntimeError(f"HTTP {resp.status}")
+                shutil.copyfileobj(resp, out, length=2 * 1024 * 1024)
+
+            if not zipfile.is_zipfile(zip_path):
+                raise RuntimeError("Downloaded file is not a valid ZIP archive (check GitHub raw link)")
+
+            RUNTIME["cartoon_skill_phase"] = "extracting_zip"
+            CARTOON_KIT_DIR.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for member in zf.infolist():
+                    dest = (CARTOON_KIT_DIR / member.filename).resolve()
+                    if not str(dest).startswith(str(CARTOON_KIT_DIR.resolve())):
+                        raise RuntimeError(f"Blocked unsafe zip path: {member.filename}")
+                zf.extractall(CARTOON_KIT_DIR)
+            zip_path.unlink(missing_ok=True)
+
+            inner_kit = skill_dir / "kit"
+            if inner_kit.is_dir():
+                for child in inner_kit.iterdir():
+                    target = CARTOON_KIT_DIR / child.name
+                    if target.exists():
+                        if target.is_dir():
+                            shutil.rmtree(target)
+                        else:
+                            target.unlink()
+                    if child.is_dir():
+                        shutil.copytree(child, target)
+                    else:
+                        shutil.copy2(child, target)
+
+        RUNTIME["cartoon_skill_phase"] = "patching_linux_paths"
+        updated_files, wd_ok = _patch_cartoon_kit_for_linux(CARTOON_KIT_DIR)
+        _link_cartoon_shorts_skill(skill_dir)
+
+        RUNTIME["cartoon_skill_ready"] = True
+        RUNTIME["cartoon_skill_phase"] = "ready"
+        log(
+            f"CartoonShorts READY | dir={CARTOON_KIT_DIR} | linux_paths_patched={updated_files} | watchdog_linux={wd_ok}"
+        )
+    except Exception as e:
+        zip_path.unlink(missing_ok=True)
+        RUNTIME["cartoon_skill_ready"] = False
+        RUNTIME["cartoon_skill_phase"] = "failed"
+        RUNTIME["cartoon_skill_error"] = str(e)
+        log(f"CartoonShorts install failed: {e}")
+
+
 
 def bootstrap_worker() -> None:
     refresh_hw_stats()
@@ -937,16 +1191,19 @@ def bootstrap_worker() -> None:
     RUNTIME["phase"] = "installing_agy"
     _install_agy_cli()
 
-    # 2. Install shared video prereqs + both skill suites in background
-    if INSTALL_ANIMATION_SKILLS or INSTALL_RICKS_SKILL:
+    # 2. Install shared video prereqs + all enabled skill suites in background
+    if INSTALL_ANIMATION_SKILLS or INSTALL_RICKS_SKILL or INSTALL_CARTOON_SHORTS_SKILL:
         RUNTIME["phase"] = "installing_skills"
         try:
             if INSTALL_ANIMATION_SKILLS:
                 RUNTIME["anim_skills_phase"] = "installing_system_deps"
             if INSTALL_RICKS_SKILL:
                 RUNTIME["ricks_phase"] = "installing_system_deps"
+            if INSTALL_CARTOON_SHORTS_SKILL:
+                RUNTIME["cartoon_skill_phase"] = "installing_system_deps"
             _ensure_shared_video_prereqs()
             _install_ricks_clip_skill()
+            _install_cartoon_shorts_skill()
             _install_claude_animation_skills()
         except Exception as e:
             log(f"Skill suite install error: {e}")
@@ -956,6 +1213,9 @@ def bootstrap_worker() -> None:
             if INSTALL_RICKS_SKILL and not RUNTIME["ricks_ready"]:
                 RUNTIME["ricks_phase"] = "failed"
                 RUNTIME["ricks_error"] = str(e)
+            if INSTALL_CARTOON_SHORTS_SKILL and not RUNTIME["cartoon_skill_ready"]:
+                RUNTIME["cartoon_skill_phase"] = "failed"
+                RUNTIME["cartoon_skill_error"] = str(e)
 
     RUNTIME["phase"] = "ready"
     log("ALL BOOTSTRAP TASKS COMPLETE.")
@@ -984,7 +1244,7 @@ def _ensure_cloudflared_bin() -> str:
     part = Path("/tmp/cloudflared.part")
     RUNTIME["tunnel_phase"] = "downloading_binary"
     req = urllib.request.Request(
-        url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.0.2"}
+        url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) salad-antigravity/1.0.3"}
     )
     with urllib.request.urlopen(req, timeout=90) as resp, open(part, "wb") as out:
         shutil.copyfileobj(resp, out, length=2 * 1024 * 1024)
@@ -1302,7 +1562,7 @@ def _render_agy_dashboard(token_val: str) -> str:
 </style>
 </head>
 <body>
-  <h1>SaladCloud × Google Antigravity <span style="font-size:12px;color:#8b949e">v1.0.2</span></h1>
+  <h1>SaladCloud × Google Antigravity <span style="font-size:12px;color:#8b949e">v1.0.3</span></h1>
 
   <div class="card">
     <h2>System & Skill Readiness</h2>
@@ -1394,6 +1654,7 @@ async function refresh() {{
       pill("Google Sign-In", d.agy_logged_in ? "ok" : "warn", d.agy_logged_in ? "Signed In" : "Not signed in"),
       pill("Remote Control", d.remote_running ? "ok" : "warn", d.remote_running ? `Online (${{d.remote_device_name}})` : "Offline"),
       pill("Blender 5.2 + Ricks", stateOf(d.ricks_ready, d.ricks_phase), d.ricks_ready ? (d.blender_version || "ready") : d.ricks_phase),
+      pill("Cartoon Shorts Skill", stateOf(d.cartoon_skill_ready, d.cartoon_skill_phase), d.cartoon_skill_ready ? "Ready" : d.cartoon_skill_phase),
       pill("Animation Skills", stateOf(d.anim_skills_ready, d.anim_skills_phase), d.anim_skills_ready ? "Ready" : d.anim_skills_phase),
       pill("Fish Audio Key", d.fish_api_key_set ? "ok" : "warn", d.fish_api_key_set ? "Configured" : "Not set"),
       pill("Cloudflare Tunnel", stateOf(d.tunnel_ready, d.tunnel_phase), d.tunnel_ready ? "Ready" : d.tunnel_phase),
@@ -1406,6 +1667,7 @@ async function refresh() {{
     const errs = [];
     if (d.agy_error) errs.push("[agy] " + d.agy_error);
     if (d.ricks_error) errs.push("[ricks] " + d.ricks_error);
+    if (d.cartoon_skill_error) errs.push("[cartoon_skill] " + d.cartoon_skill_error);
     if (d.anim_skills_error) errs.push("[anim_skills] " + d.anim_skills_error);
     const errBox = document.getElementById("errBox");
     if (errs.length > 0) {{
@@ -1497,9 +1759,10 @@ setInterval(refresh, 3000);
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log(
-        f"Config agy_salad_server v1.0.2 | device={AGY_DEVICE_NAME} | "
+        f"Config agy_salad_server v1.0.3 | device={AGY_DEVICE_NAME} | "
         f"anim_skills={INSTALL_ANIMATION_SKILLS} (voice={ANIMATION_SKILLS_VOICE}) | "
         f"ricks_skill={INSTALL_RICKS_SKILL} (blender={BLENDER_VERSION}) | "
+        f"cartoon_skill={INSTALL_CARTOON_SHORTS_SKILL} | "
         f"cloudflared={ENABLE_CLOUDFLARED} (mode={RUNTIME['tunnel_mode']})"
     )
     threading.Thread(target=bootstrap_worker, daemon=True).start()
@@ -1547,6 +1810,8 @@ def health() -> JSONResponse:
             "anim_skills_phase": RUNTIME["anim_skills_phase"],
             "ricks_ready": RUNTIME["ricks_ready"],
             "ricks_phase": RUNTIME["ricks_phase"],
+            "cartoon_skill_ready": RUNTIME["cartoon_skill_ready"],
+            "cartoon_skill_phase": RUNTIME["cartoon_skill_phase"],
             "blender_version": RUNTIME["blender_version"],
             "node_version": RUNTIME["node_version"],
             "ffmpeg_ready": RUNTIME["ffmpeg_ready"],
@@ -1604,6 +1869,9 @@ def api_status(
             "ricks_ready": RUNTIME["ricks_ready"],
             "ricks_phase": RUNTIME["ricks_phase"],
             "ricks_error": RUNTIME["ricks_error"],
+            "cartoon_skill_ready": RUNTIME["cartoon_skill_ready"],
+            "cartoon_skill_phase": RUNTIME["cartoon_skill_phase"],
+            "cartoon_skill_error": RUNTIME["cartoon_skill_error"],
             "blender_version": RUNTIME["blender_version"],
             "fish_api_key_set": bool(os.getenv("FISH_API_KEY", "").strip()),
             "tunnel_ready": RUNTIME["tunnel_ready"],
